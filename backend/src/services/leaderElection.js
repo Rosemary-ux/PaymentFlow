@@ -3,7 +3,8 @@
 const lock = require('./distributedLock');
 const logger = require('../utils/logger').child('LeaderElection');
 
-const LEADER_LOCK_KEY = 'scheduler:leader';
+const DEFAULT_JOB_NAME = 'scheduler';
+const LEADER_LOCK_KEY_PREFIX = 'leader:';
 const LEADER_LOCK_TTL_MS = parseInt(process.env.LEADER_LOCK_TTL_MS, 10) || 30_000;
 const LEADER_RENEW_INTERVAL_MS = parseInt(process.env.LEADER_RENEW_INTERVAL_MS, 10) || 15_000;
 const LEADER_ACQUIRE_INTERVAL_MS = parseInt(process.env.LEADER_ACQUIRE_INTERVAL_MS, 10) || 10_000;
@@ -20,14 +21,26 @@ let _renewTimer = null;
 let _acquireTimer = null;
 let _callbacks = { onElected: [], onDemoted: [] };
 let _running = false;
+let _jobName = DEFAULT_JOB_NAME;
+let _workerId = process.env.WORKER_ID || process.env.HOSTNAME || `worker-${process.pid}`;
 
+function getLeaderLockKey(jobName = _jobName) {
+  return `${LEADER_LOCK_KEY_PREFIX}${jobName}`;
+}
+
+/**
+ * Creates or prepares a resource in leaderElection.
+ * @param {Function} onElected - Value used by register.
+ * @param {Function} onDemoted - Value used by register.
+ * @returns {void} Completes without a return value.
+ */
 function register(onElected, onDemoted) {
   if (typeof onElected === 'function') _callbacks.onElected.push(onElected);
   if (typeof onDemoted === 'function') _callbacks.onDemoted.push(onDemoted);
 }
 
 async function _tryAcquire() {
-  const acquired = await lock.acquire(LEADER_LOCK_KEY, LEADER_LOCK_TTL_MS);
+  const acquired = await lock.acquire(getLeaderLockKey(), LEADER_LOCK_TTL_MS);
   if (acquired && !_isLeader) {
     _isLeader = true;
     _leaderSince = Date.now();
@@ -44,7 +57,7 @@ async function _tryAcquire() {
 
 async function _renew() {
   if (!_isLeader || !_token) return;
-  const renewed = await lock.renew(LEADER_LOCK_KEY, _token, LEADER_LOCK_TTL_MS);
+  const renewed = await lock.renew(getLeaderLockKey(), _token, LEADER_LOCK_TTL_MS);
   if (!renewed) {
     logger.warn('Lost leadership — lock taken by another instance');
     _demote();
@@ -90,8 +103,9 @@ function _stopAcquire() {
   }
 }
 
-async function start() {
+async function start(jobName = DEFAULT_JOB_NAME) {
   if (_running) return;
+  _jobName = jobName || DEFAULT_JOB_NAME;
   _running = true;
 
   const redisEnabled = Boolean(process.env.REDIS_HOST);
@@ -132,13 +146,17 @@ async function start() {
   _startAcquire();
 }
 
+/**
+ * Manages the module lifecycle for leaderElection.
+ * @returns {Promise<void>} Completes without a return value.
+ */
 async function stop() {
   _running = false;
   _stopAcquire();
   if (_isLeader) {
     _demote();
     if (_token) {
-      await lock.release(LEADER_LOCK_KEY, _token);
+      await lock.release(getLeaderLockKey(), _token);
       _token = null;
     }
   }
@@ -146,10 +164,18 @@ async function stop() {
   logger.info('Leader election stopped');
 }
 
+/**
+ * Validates leader in leaderElection.
+ * @returns {*} Result produced by isLeader.
+ */
 function isLeader() {
   return _isLeader;
 }
 
+/**
+ * Retrieves fencing token from leaderElection.
+ * @returns {*} Result produced by getFencingToken.
+ */
 function getFencingToken() {
   return _fencingToken;
 }
@@ -160,6 +186,10 @@ function getTenureSeconds() {
   return Math.max(0, (Date.now() - _leaderSince) / 1000);
 }
 
+function getWorkerId() {
+  return _workerId;
+}
+
 module.exports = {
   start,
   stop,
@@ -167,4 +197,7 @@ module.exports = {
   register,
   getFencingToken,
   getTenureSeconds,
+  getWorkerId,
+  getLeaderLockKey,
+  DEFAULT_JOB_NAME,
 };

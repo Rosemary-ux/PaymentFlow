@@ -890,6 +890,43 @@ table.data-table {
 .empty-state-title { font-weight: 700; font-size: 1rem; color: var(--text); }
 .empty-state-desc { font-size: 0.85rem; color: var(--text-muted); max-width: 320px; }
 
+.empty-state-panel {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 260px;
+  padding: clamp(2rem, 6vw, 3.5rem) clamp(1rem, 4vw, 2rem);
+  text-align: center;
+}
+.empty-state-illustration {
+  display: block;
+  width: clamp(96px, 16vw, 144px);
+  height: auto;
+  margin-bottom: 1.25rem;
+}
+.empty-state-panel-title {
+  margin: 0;
+  color: var(--text);
+  font-size: clamp(1.05rem, 2vw, 1.25rem);
+  font-weight: 700;
+}
+.empty-state-panel-description {
+  max-width: 36rem;
+  margin: 0.5rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.empty-state-action { margin-top: 1.25rem; min-height: 44px; }
+@media (max-width: 480px) {
+  .empty-state-panel { min-height: 220px; padding: 2rem 1rem; }
+  .empty-state-action { width: min(100%, 18rem); justify-content: center; }
+}
+
 /* ══════════════════════════════════════════════════════════
    PAGINATION
 ══════════════════════════════════════════════════════════ */
@@ -938,6 +975,42 @@ table.data-table {
   background: linear-gradient(90deg, var(--border) 25%, var(--bg-subtle) 50%, var(--border) 75%);
   background-size: 1400px 100%;
   animation: shimmer 1.6s infinite linear;
+}
+
+/* ── Pulse-style skeleton blocks (issue #13, updated for issue #607) ── */
+@keyframes skel-pulse {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0.45; }
+}
+/* Skeleton loading — Issue #607 */
+@keyframes skeleton-pulse {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+.skeleton-block {
+  background: linear-gradient(90deg, var(--skeleton-base, #e5e7eb) 25%, var(--skeleton-highlight, #f3f4f6) 50%, var(--skeleton-base, #e5e7eb) 75%);
+  background-size: 200% 100%;
+  animation: skeleton-pulse 1.5s ease-in-out infinite;
+  border-radius: 4px;
+}
+/* Dark-mode-aware skeleton tokens */
+html.dark .skeleton-block,
+:root:not(.light) .skeleton-block {
+  --skeleton-base: #25304d;
+  --skeleton-highlight: #33415f;
+}
+/* prefers-reduced-motion: drop animation, keep visual placeholder */
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-block {
+    animation: none;
+    background: var(--skeleton-base, #e5e7eb);
+  }
+}
+/* Explicit opt-out class (JS sets this when it detects reduced-motion) */
+.skeleton-block.skeleton-static,
+.skeleton-static {
+  animation: none !important;
+  background: var(--skeleton-base, #e5e7eb);
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -1767,3 +1840,138 @@ html.dark textarea::placeholder { color: var(--text-subtle); }
             justify-content: center;
           }
         }
+
+/* ══════════════════════════════════════════════════════════
+   REDUCED MOTION  (issue #20)
+   Honour prefers-reduced-motion for all payment workflows,
+   dialogs, polling indicators, and route transitions.
+   Users who opt in to reduced motion still receive full
+   status feedback — only non-essential decorative motion
+   is suppressed or shortened.
+══════════════════════════════════════════════════════════ */
+@media (prefers-reduced-motion: reduce) {
+  /*
+   * 1. Global catch-all: collapse duration / iteration for
+   *    every animation and transition in the app.
+   */
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  /*
+   * 2. Named keyframe animations used across payment workflows.
+   *    Each rule preserves the final visible state so that status
+   *    indicators (badges, banners, skeleton screens) remain
+   *    comprehensible without motion.
+   */
+
+  /* Dashboard entry animation — dashFadeUp (dashboard.jsx) */
+  .dash-wrap {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  /* Skeleton loading pulse — skel-pulse (dashboard.jsx) */
+  .skel-block {
+    animation: none !important;
+    opacity: 0.7 !important;
+  }
+
+  /* Payment-form / card slide-up transitions */
+  .pf-slide-in,
+  .pay-card-enter {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  /* Hero / landing page animated blobs */
+  .lp-blob-1,
+  .lp-blob-2,
+  .lp-blob-3 {
+    animation: none !important;
+  }
+
+  /* Spin animations used by loading / polling indicators */
+  .spin,
+  [class*="spin-"],
+  .loading-spinner {
+    animation: none !important;
+  }
+
+  /* Progress-bar fill transitions */
+  .progress-bar,
+  .progress-fill,
+  [role="progressbar"] {
+    transition: none !important;
+  }
+
+  /* Sidebar / nav open-close slide */
+  .sidebar,
+  .nav-slide {
+    transition: none !important;
+  }
+
+  /* Generic fade-in / slide-up utility classes */
+  .fade-in,
+  .slide-up,
+  .animate-in {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  /* Modal / dialog entrance animations */
+  .modal,
+  .dialog,
+  [role="dialog"] {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  /* SSE degraded banner pulse */
+  .sse-pulse,
+  .banner-pulse {
+    animation: none !important;
+  }
+
+  /* SyncButton spinner */
+  .sync-spin {
+    animation: none !important;
+  }
+}
+
+/* ── RTL Layout Scaffolding (Issue #603) ────────────────────────────────── */
+[dir="rtl"] {
+  direction: rtl;
+  text-align: right;
+}
+
+[dir="rtl"] .nav-inner,
+[dir="rtl"] .card-header,
+[dir="rtl"] .data-table th,
+[dir="rtl"] .data-table td {
+  text-align: right;
+}
+
+[dir="rtl"] .nav-brand {
+  margin-left: 1.5rem;
+  margin-right: 0;
+}
+
+[dir="rtl"] .nav-right {
+  margin-left: 0;
+  margin-right: auto;
+}
+
+[dir="rtl"] .btn {
+  flex-direction: row-reverse;
+}
+

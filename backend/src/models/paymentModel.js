@@ -1,6 +1,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { Stroops } = require('../utils/stroops');
 const softDelete = require('../utils/softDelete');
 const tenantScope = require('../plugins/tenantScope');
 const {
@@ -25,9 +26,11 @@ const paymentSchema = new mongoose.Schema(
   {
     schoolId: { type: String, required: true, index: true },
     studentId: { type: String, required: true, index: true },
+    classAtPaymentTime: { type: String, default: null },
 
     // unique: false here — uniqueness is enforced by the compound index { schoolId, txHash } below
     txHash: { type: String, required: true, index: true },
+    amountStroops: { type: String, match: /^\d+$/ },
     amount: {
       type: Number,
       required: true,
@@ -109,6 +112,7 @@ const paymentSchema = new mongoose.Schema(
     // Canonical status values are imported from constants/paymentStatus.js (Issue #72).
     status: { type: String, enum: PAYMENT_STATUS_VALUES, default: 'PENDING' },
     memo: { type: String },
+    memoHash: { type: String },
     senderAddress: { type: String, default: null },
     isSuspicious: { type: Boolean, default: false },
     suspicionReason: { type: String, default: null },
@@ -143,6 +147,12 @@ const paymentSchema = new mongoose.Schema(
 
     // Audit trail
     transactionHash: { type: String, default: null, index: true },
+    // Signed envelopes are kept only while a server submission is in progress.
+    signedSubmissionXdr: { type: String, select: false },
+    signedFeeBumpXdr: { type: String, select: false },
+    submissionIntentId: { type: mongoose.Schema.Types.ObjectId, select: false },
+    ledgerTransactionHash: { type: String },
+    feeBumpTxHash: { type: String, index: true, sparse: true },
     startedAt: { type: Date, default: null },
     submittedAt: { type: Date, default: null },
     confirmedAt: { type: Date, default: null, index: true },
@@ -175,7 +185,13 @@ const paymentSchema = new mongoose.Schema(
   },
   {
     timestamps: true,
-    toJSON: { virtuals: true },
+    toJSON: {
+      virtuals: true,
+      transform(_document, payment) {
+        if (payment.amount != null) Object.assign(payment, Stroops.fromPayment(payment).toAmountFields());
+        return payment;
+      },
+    },
     toObject: { virtuals: true },
   },
 );
@@ -186,6 +202,7 @@ paymentSchema.plugin(tenantScope, { modelName: 'Payment' });
 // Indexes
 // Compound unique index enforces per-school txHash uniqueness (same tx can exist in two schools).
 // The single-field txHash index (inline, non-unique) is kept for cross-school lookups.
+paymentSchema.index({ schoolId: 1, createdAt: -1, _id: -1 });
 paymentSchema.index({ schoolId: 1, txHash: 1 }, { unique: true });
 // Unique sparse index on txHash for fast duplicate detection across all schools.
 // sparse: true excludes documents where txHash is null (manually created records).
@@ -196,6 +213,10 @@ paymentSchema.index({ schoolId: 1, studentId: 1, confirmedAt: -1 });
 paymentSchema.index({ schoolId: 1, feeValidationStatus: 1 });
 paymentSchema.index({ schoolId: 1, isSuspicious: 1 });
 paymentSchema.index({ schoolId: 1, confirmationStatus: 1 });
+paymentSchema.index(
+  { status: 1, submittedAt: 1 },
+  { partialFilterExpression: { status: 'SUBMITTED', signedSubmissionXdr: { $exists: true } } },
+);
 paymentSchema.index({ confirmationState: 1 });
 // Partial compound index for report queries: filters out soft-deleted
 // payments so MongoDB only indexes documents that appear in aggregation
@@ -211,6 +232,15 @@ paymentSchema.index(
 );
 paymentSchema.index({ schoolId: 1, studentId: 1, feeCategory: 1 });
 
+// Issue #39 — additional compound indexes for common query patterns
+// { schoolId, status, deletedAt } — getAllPayments with status filter
+paymentSchema.index({ schoolId: 1, status: 1, deletedAt: 1 });
+paymentSchema.index({ schoolId: 1, memo: 1, status: 1 });
+// { schoolId, feeValidationStatus, deletedAt } — getOverpayments (extends single-field index)
+paymentSchema.index({ schoolId: 1, feeValidationStatus: 1, deletedAt: 1 });
+// { schoolId, studentId, deletedAt, confirmedAt } — getStudentPayments sorted by date, excl. deleted
+paymentSchema.index({ schoolId: 1, studentId: 1, deletedAt: 1, confirmedAt: -1 });
+
 paymentSchema.virtual('explorerUrl').get(function () {
   const hash = this.transactionHash || this.txHash;
   if (!hash) return null;
@@ -220,6 +250,24 @@ paymentSchema.virtual('explorerUrl').get(function () {
 
 paymentSchema.virtual('stellarExplorerUrl').get(function () {
   return this.explorerUrl;
+});
+
+paymentSchema.pre('save', async function () {
+  if (this.classAtPaymentTime != null || !this.schoolId || !this.studentId || this.studentId === 'unknown') return;
+  if (!this.isNew && !this.isModified('confirmedAt') && !this.isModified('status')) return;
+
+  // A submitted payment without a ledger timestamp gets its snapshot when it
+  // succeeds. Polled payments can already have the ledger timestamp.
+  const date = this.confirmedAt ?? (this.status === 'SUCCESS' ? (this.createdAt ?? new Date()) : null);
+  if (!date) return;
+
+  const Student = require('./studentModel');
+  const { classAtDate } = require('../utils/studentClassHistory');
+  const student = await Student.findOne(
+    { schoolId: this.schoolId, studentId: this.studentId },
+    { class: 1, classHistory: 1, createdAt: 1 },
+  ).includeDeleted().session(this.$session()).lean();
+  this.classAtPaymentTime = classAtDate(student, date);
 });
 
 /**
@@ -285,11 +333,12 @@ paymentSchema.pre('save', async function () {
   // canonical precision) so aggregates never accumulate floating-point drift.
   // Also rejects any non-finite value that somehow slipped past the validator
   // (e.g. values written directly via update operators bypass Mongoose validators).
-  const STELLAR_DECIMALS = 7;
-  const normalize = (v) => (v != null && Number.isFinite(v) ? parseFloat(v.toFixed(STELLAR_DECIMALS)) : v);
+  const normalize = (v) => Number.isFinite(v) ? Stroops.fromXLM(v).toNumber() : v;
 
   if (this.isModified('amount') && this.amount != null) {
-    this.amount = normalize(this.amount);
+    const exact = this.isModified('amountStroops') ? Stroops.fromPayment(this) : Stroops.fromXLM(this.amount);
+    this.amountStroops = exact.value.toString();
+    this.amount = exact.toNumber();
   }
   if (this.isModified('feeAmount') && this.feeAmount != null) {
     this.feeAmount = normalize(this.feeAmount);
@@ -324,7 +373,7 @@ paymentSchema.post('save', async function () {
       });
     }
 
-    if (student && student.parentEmail) {
+    if (student && student.parentEmail && !student.paymentConfirmationOptOut) {
       try {
         const emailService = require('../services/emailService');
         // Use cumulative totalPaid for accurate remaining balance (issue #1031)

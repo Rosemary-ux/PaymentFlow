@@ -1,5 +1,7 @@
 'use strict';
 
+const { setTraceAttributes } = require('../tracing/spans');
+
 /**
  * paymentController — core payment flow: instructions, intent, submit, verify.
  * req.school and req.schoolId are injected by resolveSchool middleware.
@@ -12,23 +14,25 @@ const Student = require('../models/studentModel');
 const StellarSdk = require('@stellar/stellar-sdk');
 
 const {
-  verifyTransaction,
   recordPayment,
   validatePaymentWithDynamicFee,
   determineConfirmationState,
+  pollForLedgerInclusion,
 } = require('../services/stellarService');
 const { queueForRetry } = require('../services/retryService');
+const { transition: transitionPayment } = require('../services/paymentTransitionService');
 const { server } = require('../config/stellarConfig');
 const { ACCEPTED_ASSETS } = require('../config/stellarConfig');
 const { validateTransactionHash } = require('../utils/hashValidator');
 const { getPaymentLimits, validatePaymentAmount } = require('../utils/paymentLimits');
 const { SUPPORTED_MEMO_TYPES } = require('../utils/stellarMemo');
 const { convertToLocalCurrency } = require('../services/currencyConversionService');
-const { withStellarRetry } = require('../utils/withStellarRetry');
+const { getProvider } = require('../services/providers/registry');
 const { makePaymentAuditLogger } = require('../utils/paymentAuditLogger');
 const lock = require('../services/distributedLock');
 const logger = require('../utils/logger');
 const { toMoney, decimalFromMongo, classifyFeePayment } = require('../utils/money');
+const { simulateTransaction, buildSimulationXdr } = require('../soroban/simulationService');
 
 // TTL for the per-school distributed verify lock.  Verify is a fast Horizon
 // round-trip; 30 s is more than enough while still auto-expiring on crash.
@@ -156,7 +160,8 @@ async function createPaymentIntent(req, res, next) {
     if (!limitValidation.valid) return res.status(400).json({ error: limitValidation.error, code: limitValidation.code });
 
     const memo = crypto.randomBytes(4).toString('hex').toUpperCase();
-    const ttlMs = parseInt(process.env.PAYMENT_INTENT_TTL_MS, 10) || 24 * 60 * 60 * 1000;
+    const ttlMs = Number(process.env.PAYMENT_INTENT_TTL_MS)
+      || Number(process.env.PAYMENT_INTENT_TTL_SECONDS) * 1000 || 900_000;
 
     const intent = await PaymentIntent.create({
       schoolId,
@@ -169,6 +174,42 @@ async function createPaymentIntent(req, res, next) {
       startedAt: new Date(),
     });
 
+    // Issue #634: Run a Soroban simulation dry-run before returning the intent
+    // so the frontend can show the exact fee breakdown rather than an estimate.
+    // A simulation failure returns 422 with simulation_error — the intent is
+    // NOT persisted in that case because we cannot guarantee the transaction
+    // will succeed on-chain (e.g. insufficient balance).
+    let simulation = null;
+    if (req.school.stellarAddress && feeAmount) {
+      // Build a placeholder XDR for the fee estimation — no sequence number
+      // is consumed because simulateTransaction is a read-only RPC call.
+      const xdr = buildSimulationXdr({
+        sourceAccount: req.school.stellarAddress,
+        destination: req.school.stellarAddress,
+        amount: String(feeAmount),
+        memo,
+      });
+
+      if (xdr) {
+        const simResult = await simulateTransaction(xdr);
+        if (!simResult.success) {
+          // Roll back the persisted intent before returning the error
+          await PaymentIntent.findByIdAndDelete(intent._id).catch(() => {});
+          return res.status(422).json({
+            error: 'Transaction simulation failed — cannot guarantee fee accuracy',
+            code: 'SIMULATION_FAILED',
+            simulation_error: simResult.simulation_error,
+          });
+        }
+        simulation = {
+          fee_stroops: simResult.fee_stroops,
+          resource_fee: simResult.resource_fee,
+          instruction_count: simResult.instruction_count,
+          cached: simResult.cached || false,
+        };
+      }
+    }
+
     const intentObj = intent.toObject();
     res.status(201).json({
       ...intentObj,
@@ -176,6 +217,8 @@ async function createPaymentIntent(req, res, next) {
       // to ensure the submission is matched to the correct PENDING record
       intentId: intent._id.toString(),
       categoryInfo,
+      // Issue #634: Exact fee breakdown from Soroban simulation dry-run
+      simulation,
     });
   } catch (err) {
     if (err.code === 11000) {
@@ -189,8 +232,9 @@ async function createPaymentIntent(req, res, next) {
 async function submitTransaction(req, res, next) {
   try {
     const { xdr, paymentIntentId } = req.body;
-    if (!xdr) return res.status(400).json({ error: 'Missing xdr parameter' });
+    if (!xdr) return res.status(400).json({ error: 'Missing xdr parameter', code: 'MISSING_XDR' });
 
+    const provider = getProvider(undefined, req.school);
     const tx = new StellarSdk.Transaction(xdr, require('../config/stellarConfig').networkPassphrase);
     const transactionHash = tx.hash().toString('hex');
 
@@ -203,7 +247,7 @@ async function submitTransaction(req, res, next) {
 
     const normalizedHash = hashValidation.normalized;
     const memo = tx.memo.value ? tx.memo.value.toString() : null;
-    if (!memo) return res.status(400).json({ error: 'Transaction must include the student ID as a memo' });
+    if (!memo) return res.status(400).json({ error: 'Transaction must include the student ID as a memo', code: 'MISSING_MEMO' });
 
     // Issue #1035: Match the specific PENDING record via paymentIntentId when provided
     // to avoid misattribution if multiple PENDING records exist for the same memo.
@@ -235,37 +279,51 @@ async function submitTransaction(req, res, next) {
 
     if (!paymentRecord) {
       const studentObj = await Student.findOne({ schoolId: req.schoolId, studentId: memo });
-      if (!studentObj) return res.status(404).json({ error: 'Associated student not found in the database. Cannot process transaction.' });
+      if (!studentObj) return res.status(404).json({ error: 'Associated student not found in the database. Cannot process transaction.', code: 'STUDENT_NOT_FOUND' });
       paymentRecord = new Payment({ schoolId: req.schoolId, studentId: studentObj.studentId || memo, memo, amount: 0 });
     }
 
-    paymentRecord.transactionHash = normalizedHash;
-    paymentRecord.status = 'SUBMITTED';
-    paymentRecord.submittedAt = new Date();
-    await paymentRecord.save();
+    const transitionActor = req.user?.username || req.user?.id || 'payment-controller';
+    setTraceAttributes({ schoolId: req.schoolId, paymentId: paymentRecord._id });
+    paymentRecord = (await transitionPayment(paymentRecord, 'SUBMITTED', {
+      performedBy: transitionActor,
+      schoolId: req.schoolId,
+      updates: { txHash: normalizedHash, transactionHash: normalizedHash, submittedAt: new Date() },
+      initialUpdates: { txHash: normalizedHash, transactionHash: normalizedHash },
+    })).payment;
 
+    // Submit the XDR to Horizon. A submission error (network/SDK) means the tx
+    // was never broadcast — fail immediately without polling.
     let txResponse;
     try {
-      txResponse = await withStellarRetry(() => server.submitTransaction(tx), { label: 'submitTransaction' });
+      txResponse = await provider.submitPayment(tx);
     } catch (err) {
-      paymentRecord.status = 'FAILED';
-      paymentRecord.suspicionReason = err.response?.data?.extras?.result_codes?.transaction ?? err.message;
-      await paymentRecord.save();
-      return res.status(400).json({ error: 'Transaction submission failed', code: paymentRecord.suspicionReason });
+      paymentRecord = (await transitionPayment(paymentRecord, 'FAILED', {
+        performedBy: transitionActor,
+        schoolId: req.schoolId,
+        updates: { suspicionReason: err.response?.data?.extras?.result_codes?.transaction ?? err.message },
+      })).payment;
+      logger.warn('[PaymentController] submitTransaction on-chain failure', { txHash: normalizedHash, suspicionReason: paymentRecord.suspicionReason });
+      return res.status(400).json({ error: 'Transaction submission failed', code: 'TX_SUBMISSION_FAILED' });
     }
 
     if (!txResponse.successful) {
-      paymentRecord.status = 'FAILED';
-      paymentRecord.confirmationStatus = 'failed';
-      paymentRecord.suspicionReason = 'Transaction was included in ledger but failed on-chain';
-      await paymentRecord.save();
+      paymentRecord = (await transitionPayment(paymentRecord, 'FAILED', {
+        performedBy: transitionActor,
+        schoolId: req.schoolId,
+        updates: {
+          confirmationStatus: 'failed',
+          suspicionReason: 'Transaction was included in ledger but failed on-chain',
+        },
+      })).payment;
       return res.status(400).json({ error: 'Transaction was included in the ledger but failed on-chain', code: 'TX_FAILED', hash: transactionHash });
     }
 
-    paymentRecord.status = 'SUCCESS';
-    paymentRecord.confirmedAt = new Date();
-    paymentRecord.ledgerSequence = txResponse.ledger;
-    await paymentRecord.save();
+    paymentRecord = (await transitionPayment(paymentRecord, 'SUCCESS', {
+      performedBy: transitionActor,
+      schoolId: req.schoolId,
+      updates: { confirmedAt: txResponse.created_at ? new Date(txResponse.created_at) : new Date(), ledgerSequence: txResponse.ledger },
+    })).payment;
 
     // Issue #1034: Update student balance fields using the unified balance updater.
     // This ensures submitTransaction produces the same Student state updates as
@@ -286,8 +344,9 @@ async function submitTransaction(req, res, next) {
     res.json({
       verified: true,
       hash: normalizedHash,
-      ledger: txResponse.ledger,
+      ledger: pollResult.ledger || txResponse.ledger,
       status: 'SUCCESS',
+      confirmationState: pollResult.confirmationState,
       explorerUrl: `https://stellar.expert/explorer/${network}/tx/${transactionHash}`,
     });
   } catch (err) {
@@ -324,6 +383,7 @@ async function verifyPayment(req, res, next) {
     // Idempotency — return cached result if already recorded
     const existing = await Payment.findOne({ schoolId, txHash: normalizedHash });
     if (existing) {
+      setTraceAttributes({ schoolId, paymentId: existing._id });
       await audit.success({ txHash: normalizedHash, cached: true, studentId: existing.studentId, amount: existing.amount });
 
       const targetCurrency = req.school.localCurrency || 'USD';
@@ -362,6 +422,7 @@ async function verifyPayment(req, res, next) {
     // though the unique index on Payment { schoolId, txHash } is the ultimate
     // dedup guard.  The lock is keyed per (school, txHash) so only identical
     // concurrent verify calls contend — different hashes proceed in parallel.
+    const provider = getProvider(undefined, req.school);
     const verifyLockKey = `sync:lock:${schoolId}:verify:${normalizedHash}`;
     // acquire() returns { token, fencingToken } (or null); release() needs the
     // raw token string, so destructure it — otherwise the lock never releases.
@@ -375,7 +436,7 @@ async function verifyPayment(req, res, next) {
       let result;
       try {
         // Pass schoolId so verifyTransaction scopes the student lookup to this school (#845).
-        result = await verifyTransaction(normalizedHash, req.school.stellarAddress, schoolId);
+        result = await provider.queryStatus(normalizedHash, req.school.stellarAddress, schoolId);
       } catch (stellarErr) {
         if (PERMANENT_FAIL_CODES.includes(stellarErr.code)) {
           await audit.failure(stellarErr.message, { txHash: normalizedHash, errorCode: stellarErr.code });
@@ -401,7 +462,7 @@ async function verifyPayment(req, res, next) {
       const studentObj = await Student.findOne({ schoolId, studentId: studentStrId });
       if (!studentObj) {
         await audit.failure('Associated student not found', { txHash: normalizedHash, studentId: studentStrId });
-        return res.status(404).json({ error: 'Associated student not found. Cannot record transaction.' });
+        return res.status(404).json({ error: 'Associated student not found. Cannot record transaction.', code: 'STUDENT_NOT_FOUND' });
       }
 
       // Intents are a UX convenience; an expired intent must not block crediting (#848).
@@ -618,7 +679,44 @@ async function verifyTransactionHash(req, res, next) {
   }
 }
 
+async function createDirectPayment(req, res, next) {
+  try {
+    const { studentId, amount, feeCategory, feeBreakdown, txHash, memo, assetCode = 'XLM' } = req.body;
+    if (!studentId || amount == null) {
+      return res.status(400).json({ error: 'Missing required studentId or amount', code: 'VALIDATION_ERROR' });
+    }
+    const student = await Student.findOne({ schoolId: req.schoolId, studentId, deletedAt: null });
+    if (!student) {
+      return res.status(404).json({ error: 'Student not found', code: 'STUDENT_NOT_FOUND' });
+    }
+
+    const hash = txHash || `SIM-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+    const payment = await Payment.create({
+      schoolId: req.schoolId,
+      studentId,
+      amount: Number(amount),
+      feeCategory: feeCategory || 'Tuition',
+      feeBreakdown: feeBreakdown || null,
+      memo: memo || studentId,
+      txHash: hash,
+      status: 'SUCCESS',
+      assetCode,
+      confirmedAt: new Date(),
+    });
+
+    res.status(201).json({
+      success: true,
+      payment,
+      txHash: hash,
+      message: 'Payment recorded successfully',
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
+  createDirectPayment,
   getPaymentInstructions,
   createPaymentIntent,
   submitTransaction,

@@ -1,11 +1,15 @@
 'use strict';
 
+const { Stroops, paymentAmountDecimal } = require('../utils/stroops');
+const { classifyFeePayment, decimalFromMongo, toMoneyNumber } = require('../utils/money');
+
 /**
  * paymentQueryController — read-only payment queries, all school-scoped.
  */
 
 const crypto = require('crypto');
 const Payment = require('../models/paymentModel');
+const { paginateList } = require('../utils/listCursor');
 const Student = require('../models/studentModel');
 const PendingVerification = require('../models/pendingVerificationModel');
 const { ACCEPTED_ASSETS } = require('../config/stellarConfig');
@@ -63,26 +67,25 @@ async function getStudentPayments(req, res, next) {
     const student = await Student.findOne({ schoolId: req.schoolId, studentId: req.params.studentId });
     if (!student) return res.status(404).json({ error: 'Student not found', code: 'NOT_FOUND' });
 
-    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
-    const skip = (page - 1) * limit;
-
-    const [total, payments] = await Promise.all([
-      Payment.countDocuments({ schoolId: req.schoolId, studentId: req.params.studentId, deletedAt: null }),
-      Payment.find({ schoolId: req.schoolId, studentId: req.params.studentId, deletedAt: null })
-        .sort({ confirmedAt: -1 }).skip(skip).limit(limit).lean(),
-    ]);
+    const { items: payments, pagination } = await paginateList({
+      find: (query) => Payment.find(query).lean(),
+      scope: 'student-payments',
+      filter: { schoolId: req.schoolId, studentId: req.params.studentId, deletedAt: null },
+      cursor: req.query.cursor,
+      limit,
+    });
 
     const enriched = await Promise.all(
       payments.map(async (p) => {
         const hash = p.transactionHash || p.txHash;
         const explorerUrl = hash ? `https://stellar.expert/explorer/${network}/tx/${hash}` : null;
         const converted = await enrichPaymentWithConversion(p, targetCurrency);
-        return { ...converted, explorerUrl };
+        return { ...converted, ...Stroops.fromPayment(p).toAmountFields(), explorerUrl };
       }),
     );
 
-    res.json({ payments: enriched, total, page, pages: Math.ceil(total / limit) });
+    res.json({ payments: enriched, pagination });
   } catch (err) {
     next(err);
   }
@@ -91,7 +94,7 @@ async function getStudentPayments(req, res, next) {
 async function getAllPayments(req, res, next) {
   try {
     const { schoolId } = req;
-    const { page = 1, limit = 50, startDate, endDate, minAmount, maxAmount, status, studentId, isSuspicious } = req.query;
+    const { limit = 50, startDate, endDate, minAmount, maxAmount, status, studentId, isSuspicious } = req.query;
 
     const filter = { schoolId, studentDeleted: { $ne: true }, deletedAt: null };
 
@@ -109,74 +112,56 @@ async function getAllPayments(req, res, next) {
       }
     }
 
-    if (minAmount || maxAmount) {
+    if (minAmount !== undefined || maxAmount !== undefined) {
       filter.amount = {};
-      if (minAmount) {
-        const min = Number(minAmount);
-        if (!Number.isFinite(min)) return res.status(400).json({ error: 'Invalid minAmount', code: 'VALIDATION_ERROR' });
-        filter.amount.$gte = min;
-      }
-      if (maxAmount) {
-        const max = Number(maxAmount);
-        if (!Number.isFinite(max)) return res.status(400).json({ error: 'Invalid maxAmount', code: 'VALIDATION_ERROR' });
-        filter.amount.$lte = max;
-      }
+      if (minAmount !== undefined) filter.amount.$gte = minAmount;
+      if (maxAmount !== undefined) filter.amount.$lte = maxAmount;
     }
 
     if (status) filter.status = status.toUpperCase();
     if (studentId) filter.studentId = studentId;
-    if (isSuspicious !== undefined) filter.isSuspicious = isSuspicious === 'true';
+    if (isSuspicious !== undefined) filter.isSuspicious = isSuspicious;
 
-    const pageNum = Math.max(1, parseInt(page, 10));
-    const pageSize = Math.min(100, Math.max(1, parseInt(limit, 10)));
-    const skip = (pageNum - 1) * pageSize;
-
-    const [payments, total] = await Promise.all([
-      Payment.find(filter).sort({ confirmedAt: -1 }).skip(skip).limit(pageSize).lean(),
-      Payment.countDocuments(filter),
-    ]);
+    const { items: payments, pagination } = await paginateList({
+      find: (query) => Payment.find(query).lean(),
+      scope: 'payments',
+      filter,
+      cursor: req.query.cursor,
+      limit: Math.min(100, Math.max(1, parseInt(limit, 10) || 50)),
+    });
 
     const enrichedPayments = payments.map((p) => ({
       ...p,
+      ...Stroops.fromPayment(p).toAmountFields(),
       stellarExplorerUrl: getExplorerUrl(p.transactionHash || p.txHash),
       explorerUrl: getExplorerUrl(p.transactionHash || p.txHash),
     }));
 
     res.json({
       payments: enrichedPayments,
-      pagination: {
-        page: pageNum,
-        limit: pageSize,
-        total,
-        totalPages: Math.ceil(total / pageSize),
-        hasNext: pageNum < Math.ceil(total / pageSize),
-        hasPrev: pageNum > 1,
-      },
+      pagination,
     });
   } catch (err) {
+    if (err.code === 'INVALID_CURSOR') {
+      return res.status(400).json({ error: err.message, code: 'INVALID_CURSOR' });
+    }
     next(err);
   }
 }
 
 async function getOverpayments(req, res, next) {
   try {
-    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
-    const skip = (page - 1) * limit;
-
-    const filter = { schoolId: req.schoolId, feeValidationStatus: 'overpaid' };
-    const [total, overpayments] = await Promise.all([
-      Payment.countDocuments(filter),
-      Payment.find(filter).sort({ confirmedAt: -1 }).skip(skip).limit(limit),
-    ]);
-
-    const totalExcess = overpayments.reduce((sum, p) => sum + (p.excessAmount || 0), 0);
-    res.json({
-      count: overpayments.length,
-      totalExcess,
-      overpayments,
-      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    const { items: overpayments, pagination } = await paginateList({
+      find: (query) => Payment.find(query),
+      scope: 'overpayments',
+      filter: { schoolId: req.schoolId, feeValidationStatus: 'overpaid' },
+      cursor: req.query.cursor,
+      limit,
     });
+    const totalExcess = overpayments.reduce((sum, payment) => sum + (payment.excessAmount || 0), 0);
+
+    res.json({ count: overpayments.length, totalExcess, overpayments, pagination });
   } catch (err) {
     next(err);
   }
@@ -193,16 +178,13 @@ async function getStudentBalance(req, res, next) {
     const [result, deletedCount] = await Promise.all([
       Payment.aggregate([
         { $match: { schoolId, studentId, deletedAt: null } },
-        { $group: { _id: null, totalPaid: { $sum: '$amount' }, count: { $sum: 1 } } },
+        { $group: { _id: null, totalPaid: { $sum: paymentAmountDecimal }, count: { $sum: 1 } } },
       ]),
       Payment.countDocuments({ schoolId, studentId, deletedAt: { $ne: null } }),
     ]);
 
-    const totalPaid = result.length ? parseFloat(result[0].totalPaid.toFixed(7)) : 0;
-    const remainingBalance = parseFloat(Math.max(0, student.feeAmount - totalPaid).toFixed(7));
-    const excessAmount = totalPaid > student.feeAmount
-      ? parseFloat((totalPaid - student.feeAmount).toFixed(7))
-      : 0;
+    const balance = classifyFeePayment(decimalFromMongo(result[0]?.totalPaid), student.feeAmount);
+    const { cumulativeTotal: totalPaid, remainingBalance, excessAmount } = balance;
 
     const targetCurrency = req.school.localCurrency || 'USD';
     const [feeConv, paidConv, remainingConv] = await Promise.all([
@@ -218,20 +200,21 @@ async function getStudentBalance(req, res, next) {
     if (student.fees && student.fees.length > 0) {
       const categoryPayments = await Payment.aggregate([
         { $match: { schoolId, studentId, feeCategory: { $ne: null }, deletedAt: null } },
-        { $group: { _id: '$feeCategory', totalPaid: { $sum: '$amount' }, count: { $sum: 1 } } },
+        { $group: { _id: '$feeCategory', totalPaid: { $sum: paymentAmountDecimal }, count: { $sum: 1 } } },
       ]);
       const categoryPaymentMap = {};
       categoryPayments.forEach((cp) => {
-        categoryPaymentMap[cp._id] = { totalPaid: parseFloat(cp.totalPaid.toFixed(7)), installmentCount: cp.count };
+        categoryPaymentMap[cp._id] = { totalPaid: decimalFromMongo(cp.totalPaid), installmentCount: cp.count };
       });
       categoryBreakdown = student.fees.map((fee) => {
         const paid = categoryPaymentMap[fee.category] || { totalPaid: 0, installmentCount: 0 };
+        const category = classifyFeePayment(paid.totalPaid, fee.amount);
         return {
           category: fee.category,
           amount: fee.amount,
-          totalPaid: paid.totalPaid,
-          remainingBalance: Math.max(0, fee.amount - paid.totalPaid),
-          paid: paid.totalPaid >= fee.amount,
+          totalPaid: category.cumulativeTotal,
+          remainingBalance: category.remainingBalance,
+          paid: category.feePaid,
           installmentCount: paid.installmentCount,
           paymentDeadline: fee.paymentDeadline,
         };
@@ -264,28 +247,16 @@ async function getStudentBalance(req, res, next) {
 
 async function getSuspiciousPayments(req, res, next) {
   try {
-    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
-    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
-    const skip = (pageNum - 1) * pageSize;
-    const filter = { schoolId: req.schoolId, isSuspicious: true };
-
-    const [suspicious, total] = await Promise.all([
-      Payment.find(filter).sort({ confirmedAt: -1 }).skip(skip).limit(pageSize),
-      Payment.countDocuments(filter),
-    ]);
-
-    res.json({
-      count: suspicious.length,
-      suspicious,
-      pagination: {
-        page: pageNum,
-        limit: pageSize,
-        total,
-        totalPages: Math.ceil(total / pageSize),
-        hasNext: pageNum < Math.ceil(total / pageSize),
-        hasPrev: pageNum > 1,
-      },
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const { items: suspicious, pagination } = await paginateList({
+      find: (query) => Payment.find(query),
+      scope: 'suspicious',
+      filter: { schoolId: req.schoolId, isSuspicious: true },
+      cursor: req.query.cursor,
+      limit,
     });
+
+    res.json({ count: suspicious.length, suspicious, pagination });
   } catch (err) {
     next(err);
   }
@@ -293,28 +264,16 @@ async function getSuspiciousPayments(req, res, next) {
 
 async function getPendingPayments(req, res, next) {
   try {
-    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
-    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
-    const skip = (pageNum - 1) * pageSize;
-    const filter = { schoolId: req.schoolId, confirmationStatus: 'pending_confirmation' };
-
-    const [pending, total] = await Promise.all([
-      Payment.find(filter).sort({ confirmedAt: -1 }).skip(skip).limit(pageSize),
-      Payment.countDocuments(filter),
-    ]);
-
-    res.json({
-      count: pending.length,
-      pending,
-      pagination: {
-        page: pageNum,
-        limit: pageSize,
-        total,
-        totalPages: Math.ceil(total / pageSize),
-        hasNext: pageNum < Math.ceil(total / pageSize),
-        hasPrev: pageNum > 1,
-      },
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const { items: pending, pagination } = await paginateList({
+      find: (query) => Payment.find(query),
+      scope: 'pending',
+      filter: { schoolId: req.schoolId, confirmationStatus: 'pending_confirmation' },
+      cursor: req.query.cursor,
+      limit,
     });
+
+    res.json({ count: pending.length, pending, pagination });
   } catch (err) {
     next(err);
   }
@@ -348,19 +307,7 @@ async function getExchangeRates(req, res, next) {
     const { _getRates } = require('../services/currencyConversionService');
     const rateEntry = await _getRates(targetCurrency);
 
-    if (!rateEntry) {
-      return res.json({
-        available: false,
-        currency: targetCurrency,
-        rates: null,
-        lastFetchedAt: null,
-        stale: false,
-        staleAge: null,
-        message: 'Price feed is currently unavailable. Amounts are shown in XLM only.',
-      });
-    }
-
-    res.json({
+    const payload = rateEntry ? {
       available: true,
       currency: targetCurrency,
       rates: rateEntry.rates,
@@ -368,7 +315,24 @@ async function getExchangeRates(req, res, next) {
       stale: rateEntry.stale || false,
       staleAge: rateEntry.staleAge || null,
       rateTimestamp: rateEntry.fetchedAt.toISOString(),
-    });
+    } : {
+      available: false,
+      currency: targetCurrency,
+      rates: null,
+      lastFetchedAt: null,
+      stale: false,
+      staleAge: null,
+      message: 'Price feed is currently unavailable. Amounts are shown in XLM only.',
+    };
+
+    // The same URL can serve different school currencies. Request credentials
+    // also affect access, so shared caches must key on them.
+    for (const field of ['X-School-ID', 'X-School-Slug', 'Authorization', 'Cookie']) {
+      res.vary(field);
+    }
+    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=120');
+    res.removeHeader('Pragma');
+    res.json(payload);
   } catch (err) {
     next(err);
   }
@@ -385,11 +349,11 @@ async function getPaymentSummary(req, res, next) {
       ]),
       Payment.aggregate([
         { $match: { schoolId, status: 'SUCCESS', deletedAt: null, studentDeleted: { $ne: true } } },
-        { $group: { _id: null, totalXlmCollected: { $sum: '$amount' } } },
+        { $group: { _id: null, totalXlmCollected: { $sum: paymentAmountDecimal } } },
       ]),
       Payment.aggregate([
         { $match: { schoolId, status: 'SUCCESS', deletedAt: null, studentDeleted: { $ne: true }, feeCategory: { $ne: null } } },
-        { $group: { _id: '$feeCategory', totalCollected: { $sum: '$amount' }, paymentCount: { $sum: 1 } } },
+        { $group: { _id: '$feeCategory', totalCollected: { $sum: paymentAmountDecimal }, paymentCount: { $sum: 1 } } },
       ]),
     ]);
 
@@ -400,10 +364,10 @@ async function getPaymentSummary(req, res, next) {
       totalStudents: s.totalStudents,
       paidCount: s.paidCount,
       unpaidCount: s.unpaidCount,
-      totalXlmCollected: parseFloat(x.totalXlmCollected.toFixed(7)),
+      totalXlmCollected: toMoneyNumber(decimalFromMongo(x.totalXlmCollected)),
       categoryBreakdown: categoryStats.map((cat) => ({
         category: cat._id,
-        totalCollected: parseFloat(cat.totalCollected.toFixed(7)),
+        totalCollected: toMoneyNumber(decimalFromMongo(cat.totalCollected)),
         paymentCount: cat.paymentCount,
       })),
     });

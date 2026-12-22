@@ -83,6 +83,10 @@ async function _isReplay(deliveryId) {
   return false;
 }
 
+/**
+ * Provides the reset nonces operation in webhookService.
+ * @returns {void} Completes without a return value.
+ */
 function _resetNonces() { _localNonces.clear(); }
 
 // ── HMAC helpers ─────────────────────────────────────────────────────────────
@@ -114,6 +118,34 @@ function generateSignature(payload, secret) {
 function generateSignatureV2(timestamp, deliveryId, rawBody, secret) {
   const signingBase = `${timestamp}.${deliveryId}.${rawBody}`;
   return crypto.createHmac('sha256', secret).update(signingBase).digest('hex');
+}
+
+/**
+ * SDK helper for consumers to verify an inbound webhook delivery.
+ * Checks the timestamp tolerance (300 s) and the HMAC-SHA256 signature.
+ *
+ * @param {string|Buffer} payload  Raw request body (exact bytes received)
+ * @param {object} headers         Request headers (lowercase keys)
+ * @param {string} secret          HMAC secret
+ * @returns {{ valid: boolean, reason?: string }}
+ */
+function verifyWebhookSignature(payload, headers, secret) {
+  const TOLERANCE_S = 300;
+  const ts = parseInt(headers['x-stellaredupay-timestamp'] || headers['X-StellarEduPay-Timestamp'], 10);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > TOLERANCE_S) {
+    return { valid: false, reason: 'timestamp out of tolerance' };
+  }
+  const sigHeader = headers['x-stellaredupay-signature'] || headers['X-StellarEduPay-Signature'] || '';
+  const [, provided] = sigHeader.split('sha256=');
+  if (!provided) return { valid: false, reason: 'missing signature' };
+  const body = typeof payload === 'string' ? payload : payload.toString();
+  const expected = crypto.createHmac('sha256', secret).update(body).digest('hex');
+  const expectedBuf = Buffer.from(expected, 'hex');
+  let providedBuf;
+  try { providedBuf = Buffer.from(provided, 'hex'); } catch { return { valid: false, reason: 'invalid signature format' }; }
+  if (expectedBuf.length !== providedBuf.length) return { valid: false, reason: 'signature length mismatch' };
+  if (!crypto.timingSafeEqual(expectedBuf, providedBuf)) return { valid: false, reason: 'signature mismatch' };
+  return { valid: true };
 }
 
 function verifySignature(payload, providedSignature, secret) {
@@ -148,9 +180,48 @@ function verifySignatureV2(timestamp, deliveryId, rawBody, providedSignature, se
 }
 
 // ── Backoff ──────────────────────────────────────────────────────────────────
+//
+// Exponential backoff with ±10 % jitter and a hard cap.
+//
+// Base delays follow the original three slots (1 min, 5 min, 15 min) so
+// existing behaviour is preserved when MAX_ATTEMPTS ≤ 3.  For higher attempt
+// counts the delay grows with each slot until WEBHOOK_MAX_BACKOFF_MS is
+// reached, preventing runaway 15-min sleeps on every attempt forever.
+//
+// The ±10 % jitter spreads retry storms when many deliveries fail together.
+//
+// env: WEBHOOK_MAX_BACKOFF_MS  (default 900_000 — 15 min, same as before)
+//
+const WEBHOOK_MAX_BACKOFF_MS = parseInt(process.env.WEBHOOK_MAX_BACKOFF_MS || '900000', 10);
+
+/**
+ * Retrieves backoff delay from webhookService.
+ * @param {number} attemptNumber - Value used by getBackoffDelay.
+ * @returns {*} Result produced by getBackoffDelay.
+ */
 function getBackoffDelay(attemptNumber) {
   const delays = [60_000, 300_000, 900_000]; // 1 min, 5 min, 15 min
-  return delays[Math.min(attemptNumber, delays.length - 1)];
+  const base = delays[Math.min(attemptNumber, delays.length - 1)];
+  const capped = Math.min(base, WEBHOOK_MAX_BACKOFF_MS);
+  // ±10 % jitter: multiply by a random value in [0.9, 1.1]
+  const jitter = 0.9 + Math.random() * 0.2;
+  return Math.round(capped * jitter);
+}
+
+/**
+ * Returns true when an HTTP status code represents a permanent (non-retriable)
+ * client error. 4xx responses (except 408 Request Timeout, 429 Too Many
+ * Requests, and 425 Too Early) are not recoverable by retrying — the payload
+ * or endpoint configuration must change.
+ *
+ * @param {number|null} statusCode
+ * @returns {boolean}
+ */
+function isPermanentError(statusCode) {
+  if (!statusCode || statusCode < 400 || statusCode >= 500) return false;
+  // Retriable 4xx: request timeout, rate-limit, too-early
+  const RETRIABLE_4XX = new Set([408, 425, 429]);
+  return !RETRIABLE_4XX.has(statusCode);
 }
 
 // ── DNS pinning: re-resolve at send time ──────────────────────────────────────
@@ -163,7 +234,7 @@ function getBackoffDelay(attemptNumber) {
  * to a private IP) is caught at delivery time.
  *
  * @param {string} url
- * @returns {Promise<{ ok: boolean, reason?: string }>}
+ * @returns {Promise<object>} Verification result with an optional rejection reason.
  */
 async function _validateAtSendTime(url) {
   let parsed;
@@ -218,11 +289,19 @@ function _buildAxiosInstance() {
 async function _writeDeliveryLog({
   endpointId, schoolId, deliveryId, event, payload,
   statusCode, responseBody, success, attemptCount, durationMs, error,
+  responseClass,
 }) {
   try {
     const truncated = responseBody
       ? String(responseBody).slice(0, 1024)
       : null;
+    // Derive responseClass from statusCode/error if not provided explicitly.
+    const resolvedClass = responseClass || (() => {
+      try {
+        const { classifyStatus } = require('../metrics/webhookMetrics');
+        return classifyStatus(statusCode || null, error || null);
+      } catch (_) { return null; }
+    })();
     await WebhookDelivery.create({
       endpointId,
       schoolId,
@@ -230,6 +309,7 @@ async function _writeDeliveryLog({
       event,
       payload,
       statusCode: statusCode || null,
+      responseClass: resolvedClass,
       responseBody: truncated,
       success,
       attemptCount,
@@ -237,6 +317,20 @@ async function _writeDeliveryLog({
       error: error || null,
       lastAttemptAt: new Date(),
     });
+
+    if (endpointId) {
+      const WebhookEndpoint = require('../models/webhookEndpointModel');
+      const attemptedAt = new Date();
+      await WebhookEndpoint.updateOne(
+        { _id: endpointId, schoolId },
+        success
+          ? { $set: { consecutiveFailures: 0, lastDeliveredAt: attemptedAt, lastStatusCode: statusCode || null } }
+          : {
+            $inc: { consecutiveFailures: 1 },
+            $set: { lastFailedAt: attemptedAt, lastStatusCode: statusCode || null },
+          }
+      );
+    }
   } catch (err) {
     logger.error('Failed to write webhook delivery log', {
       deliveryId, endpointId, error: err.message,
@@ -262,7 +356,7 @@ async function _writeDeliveryLog({
  * @param {string|null} opts.endpointId    ObjectId string of WebhookEndpoint (null for legacy)
  * @param {string|null} opts.schoolId
  * @param {number}  [opts.attemptCount=1]
- * @returns {Promise<{success: boolean, statusCode?: number, error?: string, deliveryId: string}>}
+ * @returns {Promise<object>} Delivery result and any associated status or error details.
  */
 async function _sendToUrl({
   url, event, filteredPayload, rawPayload, secret, deliveryId,
@@ -313,9 +407,12 @@ async function _sendToUrl({
     headers['X-StellarEduPay-Signature-V2'] = `sha256=${generateSignatureV2(timestamp, deliveryId, rawBody, secret)}`;
   }
 
-  // Generic tracing header (#978); the vendor-specific correlation + signature
+  // Generic tracing header (#978, #275); the vendor-specific correlation + signature
   // headers are already set above.
-  if (correlationId) headers['X-Correlation-ID'] = correlationId;
+  if (correlationId) {
+    headers['X-Correlation-ID'] = correlationId;
+    headers['X-Request-ID'] = correlationId;
+  }
 
   const http = _buildAxiosInstance();
   const startTime = Date.now();
@@ -335,7 +432,8 @@ async function _sendToUrl({
     // #868: record success metric
     try {
       const { recordDeliverySuccess } = require('../metrics/webhookMetrics');
-      recordDeliverySuccess(event, durationMs);
+      if (schoolId) recordDeliverySuccess(event, durationMs, response.status, schoolId);
+      else recordDeliverySuccess(event, durationMs, response.status);
     } catch (_) {}
 
     if (endpointId) {
@@ -346,6 +444,7 @@ async function _sendToUrl({
         endpointId, schoolId, deliveryId, event, payload: filteredPayload,
         statusCode: response.status, responseBody: truncatedBody,
         success: true, attemptCount, durationMs, error: null,
+        responseClass: '2xx',
       });
     }
 
@@ -378,11 +477,14 @@ async function _sendToUrl({
       url, event, deliveryId, correlationId, error: errorMessage, durationMs,
     });
 
-    // #868: record failure metric
+    // #868: record failure metric with status class
     try {
-      const { recordDeliveryFailure } = require('../metrics/webhookMetrics');
-      recordDeliveryFailure(event, durationMs, false, schoolId);
-    } catch (_) {}
+      const { recordDeliveryFailure, classifyStatus } = require('../metrics/webhookMetrics');
+      recordDeliveryFailure(event, durationMs, false, schoolId, statusCode, errorMessage);
+      // Compute once here so we can pass it to the delivery log and the return value
+      // without requiring a second import inside _writeDeliveryLog.
+      var resolvedResponseClass = classifyStatus(statusCode, errorMessage); // eslint-disable-line no-var
+    } catch (_) { var resolvedResponseClass = null; } // eslint-disable-line no-var
 
     if (endpointId) {
       const truncatedBody = err.response?.data
@@ -392,10 +494,22 @@ async function _sendToUrl({
         endpointId, schoolId, deliveryId, event, payload: filteredPayload,
         statusCode, responseBody: truncatedBody,
         success: false, attemptCount, durationMs, error: errorMessage,
+        responseClass: resolvedResponseClass,
       });
     }
 
-    return { success: false, statusCode, error: errorMessage, deliveryId };
+    return {
+      success: false,
+      statusCode,
+      error: errorMessage,
+      deliveryId,
+      // Expose the pre-computed class so callers (retryWebhook, queueWebhookRetry)
+      // can persist it on the WebhookRetry document without re-importing classifyStatus.
+      responseClass: resolvedResponseClass,
+      // Callers (retryWebhook, queueWebhookRetry) use this flag to decide
+      // whether to skip the retry queue entirely for permanent client errors.
+      isPermanent: isPermanentError(statusCode),
+    };
   }
 }
 
@@ -412,7 +526,7 @@ async function _sendToUrl({
  * @param {string} event
  * @param {object} rawPayload      Full payload (may contain PII)
  * @param {string[]|null} allowedFields  From school.webhookPayloadConfig.allowedFields
- * @returns {Promise<Array<{endpointId, success, statusCode?, error?, deliveryId}>>}
+ * @returns {Promise<Array.<object>>} Delivery result for each subscribed endpoint.
  */
 async function fireWebhookToEndpoints(schoolId, event, rawPayload, allowedFields = null) {
   // #867: build the PII-filtered payload once for all endpoints of this school
@@ -469,10 +583,22 @@ async function fireWebhookToEndpoints(schoolId, event, rawPayload, allowedFields
 
     // Queue for retry on failure
     if (!result.success) {
-      try {
-        await queueWebhookRetry(ep.url, event, rawPayload, result.error, ep.secret, deliveryId, ep._id, schoolId);
-      } catch (qErr) {
-        logger.error('Failed to queue webhook retry', { endpointId: ep._id, error: qErr.message });
+      if (result.isPermanent) {
+        // 4xx permanent errors (e.g. 400, 401, 403, 410) must not be retried —
+        // the payload or endpoint configuration must change first.
+        logger.warn('Webhook delivery permanently failed (4xx) — skipping retry queue', {
+          endpointId: ep._id, deliveryId, statusCode: result.statusCode, event,
+        });
+        try {
+          const { recordTerminalOutcome } = require('../metrics/webhookMetrics');
+          recordTerminalOutcome(event, 'permanent_error');
+        } catch (_) {}
+      } else {
+        try {
+          await queueWebhookRetry(ep.url, event, rawPayload, result.error, ep.secret, deliveryId, ep._id, schoolId, result.responseClass || null);
+        } catch (qErr) {
+          logger.error('Failed to queue webhook retry', { endpointId: ep._id, error: qErr.message });
+        }
       }
     }
 
@@ -496,7 +622,7 @@ async function fireWebhookToEndpoints(schoolId, event, rawPayload, allowedFields
  * @param {string|null} deliveryId
  * @param {string|null} endpointId  ObjectId string if known (for delivery log)
  * @param {string|null} schoolId
- * @returns {Promise<{success, statusCode?, error?, queued?, deliveryId}>}
+ * @returns {Promise<object>} Delivery result and any associated status or error details.
  */
 async function fireWebhook(url, event, payload, secret = null, deliveryId = null, endpointId = null, schoolId = null) {
   const correlationId = payload?.correlationId || null;
@@ -527,8 +653,18 @@ async function fireWebhook(url, event, payload, secret = null, deliveryId = null
   });
 
   if (!result.success) {
+    if (result.isPermanent) {
+      logger.warn('Webhook delivery permanently failed (4xx) — skipping retry queue', {
+        url, event, statusCode: result.statusCode, deliveryId: id,
+      });
+      try {
+        const { recordTerminalOutcome } = require('../metrics/webhookMetrics');
+        recordTerminalOutcome(event, 'permanent_error');
+      } catch (_) {}
+      return { ...result, queued: false };
+    }
     try {
-      await queueWebhookRetry(url, event, payload, result.error, secret, id, endpointId, schoolId);
+      await queueWebhookRetry(url, event, payload, result.error, secret, id, endpointId, schoolId, result.responseClass || null);
       return { ...result, queued: true };
     } catch (qErr) {
       logger.error('Failed to queue webhook retry', { url, event, error: qErr.message });
@@ -540,7 +676,20 @@ async function fireWebhook(url, event, payload, secret = null, deliveryId = null
 }
 
 // ── Retry queue ───────────────────────────────────────────────────────────────
-async function queueWebhookRetry(url, event, payload, error, secret = null, deliveryId = null, endpointId = null, schoolId = null) {
+/**
+ * Dispatches webhook retry through webhookService.
+ * @param {string} url - Value used by queueWebhookRetry.
+ * @param {object} event - Value used by queueWebhookRetry.
+ * @param {object} payload - Value used by queueWebhookRetry.
+ * @param {object} error - Value used by queueWebhookRetry.
+ * @param {*} secret - Value used by queueWebhookRetry.
+ * @param {string} deliveryId - Value used by queueWebhookRetry.
+ * @param {string} endpointId - Value used by queueWebhookRetry.
+ * @param {string} schoolId - Value used by queueWebhookRetry.
+ * @param {*} responseClass - Value used by queueWebhookRetry.
+ * @returns {Promise<void>} Completes without a return value.
+ */
+async function queueWebhookRetry(url, event, payload, error, secret = null, deliveryId = null, endpointId = null, schoolId = null, responseClass = null) {
   const nextRetryAt = new Date(Date.now() + getBackoffDelay(0));
   const id = deliveryId || uuidv4();
 
@@ -558,7 +707,14 @@ async function queueWebhookRetry(url, event, payload, error, secret = null, deli
     maxAttempts: WEBHOOK_MAX_ATTEMPTS,
     nextRetryAt,
     lastError: error,
-    errorLog: [{ attemptNumber: 0, error, timestamp: new Date() }],
+    responseClass: responseClass || null,
+    errorLog: [{
+      attemptNumber: 0,
+      error,
+      statusCode: null,
+      responseClass: responseClass || null,
+      timestamp: new Date(),
+    }],
   });
 }
 
@@ -629,6 +785,11 @@ async function processPendingRetries() {
   }
 }
 
+/**
+ * Dispatches webhook through webhookService.
+ * @param {*} retry - Value used by retryWebhook.
+ * @returns {Promise<void>} Completes without a return value.
+ */
 async function retryWebhook(retry) {
   const correlationId = retry.correlationId || retry.payload?.correlationId || null;
 
@@ -661,8 +822,57 @@ async function retryWebhook(retry) {
   if (result.success) {
     await WebhookRetry.updateOne(
       { _id: retry._id },
-      { $set: { status: 'succeeded', succeededAt: new Date(), lastAttemptAt: new Date(), leasedAt: null, leasedBy: null } }
+      { $set: { status: 'succeeded', terminalOutcome: 'succeeded', succeededAt: new Date(), lastAttemptAt: new Date(), leasedAt: null, leasedBy: null } }
     );
+    // Record attempt count and terminal success metrics
+    try {
+      const { recordRetryAttempt, recordTerminalOutcome } = require('../metrics/webhookMetrics');
+      recordRetryAttempt(retry.event, attemptNumber);
+      recordTerminalOutcome(retry.event, 'succeeded');
+    } catch (_) {}
+    return;
+  }
+
+  // Record the attempt regardless of whether we will retry or not
+  try {
+    const { recordRetryAttempt } = require('../metrics/webhookMetrics');
+    recordRetryAttempt(retry.event, attemptNumber);
+  } catch (_) {}
+
+  // 4xx permanent error — do not retry; mark as failed immediately
+  if (result.isPermanent) {
+    logger.warn('Webhook retry permanently failed (4xx) — not re-queuing', {
+      url: retry.url, event: retry.event, deliveryId: retry.deliveryId,
+      correlationId, statusCode: result.statusCode, attempt: attemptNumber,
+    });
+    await WebhookRetry.updateOne(
+      { _id: retry._id },
+      {
+        $set: {
+          status: 'failed',
+          terminalOutcome: 'permanent_error',
+          responseClass: result.responseClass || null,
+          attemptCount: attemptNumber,
+          lastError: result.error,
+          lastAttemptAt: new Date(),
+          leasedAt: null,
+          leasedBy: null,
+        },
+        $push: {
+          errorLog: {
+            attemptNumber,
+            error: result.error,
+            statusCode: result.statusCode || null,
+            responseClass: result.responseClass || null,
+            timestamp: new Date(),
+          },
+        },
+      }
+    );
+    try {
+      const { recordTerminalOutcome } = require('../metrics/webhookMetrics');
+      recordTerminalOutcome(retry.event, 'permanent_error');
+    } catch (_) {}
     return;
   }
 
@@ -671,8 +881,25 @@ async function retryWebhook(retry) {
     await WebhookRetry.updateOne(
       { _id: retry._id },
       {
-        $set: { status: 'pending', attemptCount: attemptNumber, nextRetryAt, lastError: result.error, lastAttemptAt: new Date(), leasedAt: null, leasedBy: null },
-        $push: { errorLog: { attemptNumber, error: result.error, timestamp: new Date() } },
+        $set: {
+          status: 'pending',
+          responseClass: result.responseClass || null,
+          attemptCount: attemptNumber,
+          nextRetryAt,
+          lastError: result.error,
+          lastAttemptAt: new Date(),
+          leasedAt: null,
+          leasedBy: null,
+        },
+        $push: {
+          errorLog: {
+            attemptNumber,
+            error: result.error,
+            statusCode: result.statusCode || null,
+            responseClass: result.responseClass || null,
+            timestamp: new Date(),
+          },
+        },
       }
     );
   } else {
@@ -684,17 +911,33 @@ async function retryWebhook(retry) {
     await WebhookRetry.updateOne(
       { _id: retry._id },
       {
-        $set: { status: 'failed', attemptCount: attemptNumber, lastError: result.error, lastAttemptAt: new Date(), leasedAt: null, leasedBy: null },
-        $push: { errorLog: { attemptNumber, error: result.error, timestamp: new Date() } },
+        $set: {
+          status: 'failed',
+          terminalOutcome: 'dead_lettered',
+          responseClass: result.responseClass || null,
+          attemptCount: attemptNumber,
+          lastError: result.error,
+          lastAttemptAt: new Date(),
+          leasedAt: null,
+          leasedBy: null,
+        },
+        $push: {
+          errorLog: {
+            attemptNumber,
+            error: result.error,
+            statusCode: result.statusCode || null,
+            responseClass: result.responseClass || null,
+            timestamp: new Date(),
+          },
+        },
       }
     );
 
-    // #868: increment dead-letter metric
+    // Record dead-letter metrics
     try {
-      const { recordDeliveryFailure } = require('../metrics/webhookMetrics');
-      recordDeliveryFailure(retry.event, 0, true, retry.schoolId || 'unknown');
-      // Refresh gauge asynchronously
-      const { refreshDeadLetterGauge } = require('../metrics/webhookMetrics');
+      const { recordDeadLetter, recordTerminalOutcome, refreshDeadLetterGauge } = require('../metrics/webhookMetrics');
+      recordDeadLetter(retry.schoolId || 'unknown');
+      recordTerminalOutcome(retry.event, 'dead_lettered');
       refreshDeadLetterGauge().catch(() => {});
     } catch (_) {}
   }
@@ -708,6 +951,14 @@ async function retryWebhook(retry) {
 // backward-compatibility with schools that still have only webhookUrl on the
 // School document.
 
+/**
+ * Provides the dispatch to school operation in webhookService.
+ * @param {string} schoolId - Value used by _dispatchToSchool.
+ * @param {object} event - Value used by _dispatchToSchool.
+ * @param {*} rawPayload - Value used by _dispatchToSchool.
+ * @param {object} school - Value used by _dispatchToSchool.
+ * @returns {Promise<*>} Result produced by _dispatchToSchool.
+ */
 async function _dispatchToSchool(schoolId, event, rawPayload, school) {
   // Try multi-endpoint path first
   const allowedFields = school?.webhookPayloadConfig?.allowedFields || null;
@@ -722,6 +973,14 @@ async function _dispatchToSchool(schoolId, event, rawPayload, school) {
   return results;
 }
 
+/**
+ * Dispatches payment confirmed through webhookService.
+ * @param {string} webhookUrl - Value used by notifyPaymentConfirmed.
+ * @param {object} payment - Value used by notifyPaymentConfirmed.
+ * @param {object} student - Value used by notifyPaymentConfirmed.
+ * @param {*} secret - Value used by notifyPaymentConfirmed.
+ * @returns {Promise<*>} Result produced by notifyPaymentConfirmed.
+ */
 async function notifyPaymentConfirmed(webhookUrl, payment, student, secret = null) {
   // Legacy direct-URL callers (e.g. paymentSavedSubscribers before migration)
   if (webhookUrl) {
@@ -746,6 +1005,13 @@ async function notifyPaymentConfirmed(webhookUrl, payment, student, secret = nul
   return null;
 }
 
+/**
+ * Dispatches payment pending through webhookService.
+ * @param {string} webhookUrl - Value used by notifyPaymentPending.
+ * @param {object} payment - Value used by notifyPaymentPending.
+ * @param {*} secret - Value used by notifyPaymentPending.
+ * @returns {Promise<*>} Result produced by notifyPaymentPending.
+ */
 async function notifyPaymentPending(webhookUrl, payment, secret = null) {
   if (webhookUrl) {
     return fireWebhook(webhookUrl, 'payment.pending', {
@@ -764,6 +1030,14 @@ async function notifyPaymentPending(webhookUrl, payment, secret = null) {
   return null;
 }
 
+/**
+ * Dispatches payment failed through webhookService.
+ * @param {string} webhookUrl - Value used by notifyPaymentFailed.
+ * @param {object} payment - Value used by notifyPaymentFailed.
+ * @param {string} reason - Value used by notifyPaymentFailed.
+ * @param {*} secret - Value used by notifyPaymentFailed.
+ * @returns {Promise<*>} Result produced by notifyPaymentFailed.
+ */
 async function notifyPaymentFailed(webhookUrl, payment, reason, secret = null) {
   if (webhookUrl) {
     return fireWebhook(webhookUrl, 'payment.failed', {
@@ -780,6 +1054,14 @@ async function notifyPaymentFailed(webhookUrl, payment, reason, secret = null) {
   return null;
 }
 
+/**
+ * Dispatches payment refunded through webhookService.
+ * @param {string} webhookUrl - Value used by notifyPaymentRefunded.
+ * @param {*} refundEvent - Value used by notifyPaymentRefunded.
+ * @param {object} student - Value used by notifyPaymentRefunded.
+ * @param {*} secret - Value used by notifyPaymentRefunded.
+ * @returns {Promise<*>} Result produced by notifyPaymentRefunded.
+ */
 async function notifyPaymentRefunded(webhookUrl, refundEvent, student, secret = null) {
   if (webhookUrl) {
     return fireWebhook(webhookUrl, 'payment.refunded', {
@@ -796,6 +1078,14 @@ async function notifyPaymentRefunded(webhookUrl, refundEvent, student, secret = 
   return null;
 }
 
+/**
+ * Dispatches payment suspicious through webhookService.
+ * @param {string} webhookUrl - Value used by notifyPaymentSuspicious.
+ * @param {object} payment - Value used by notifyPaymentSuspicious.
+ * @param {string} reason - Value used by notifyPaymentSuspicious.
+ * @param {*} secret - Value used by notifyPaymentSuspicious.
+ * @returns {Promise<*>} Result produced by notifyPaymentSuspicious.
+ */
 async function notifyPaymentSuspicious(webhookUrl, payment, reason, secret = null) {
   if (webhookUrl) {
     return fireWebhook(webhookUrl, 'payment.suspicious', {
@@ -917,12 +1207,15 @@ module.exports = {
   verifySignature,
   generateSignatureV2,
   verifySignatureV2,
+  verifyWebhookSignature,
   // Retry
   queueWebhookRetry,
   processPendingRetries,
   retryWebhook,
   recoverStuckLeases,
   getBackoffDelay,
+  isPermanentError,
+  WEBHOOK_MAX_BACKOFF_MS,
   // Internal dispatch helper (exported for testing)
   _dispatchToSchool,
   // Testing internals

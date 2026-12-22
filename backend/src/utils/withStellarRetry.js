@@ -1,5 +1,6 @@
 'use strict';
 
+const { withSpan } = require('../tracing/spans');
 const logger = require('./logger').child('StellarRetry');
 
 const MAX_ATTEMPTS = parseInt(process.env.STELLAR_CALL_RETRY_ATTEMPTS, 10) || 3;
@@ -12,11 +13,22 @@ function getStatus(err) {
   return err.response?.status || err.response?.statusCode || err.status || err.statusCode;
 }
 
+/**
+ * Validates transient in withStellarRetry.
+ * @param {*} err - Value used by isTransient.
+ * @returns {*} Result produced by isTransient.
+ */
 function isTransient(err) {
   const s = getStatus(err);
   return NETWORK_CODES.has(err.code) || /timeout|network|socket hang up/i.test(err.message || '') || s === 429 || (s >= 500 && s < 600);
 }
 
+/**
+ * Computes or normalizes horizon error in withStellarRetry.
+ * @param {*} err - Value used by classifyHorizonError.
+ * @param {object} context - Value used by classifyHorizonError.
+ * @returns {*} Result produced by classifyHorizonError.
+ */
 function classifyHorizonError(err, context = '') {
   const s = getStatus(err);
   // originalError is attached to every classified error (mirroring the
@@ -45,6 +57,12 @@ function classifyHorizonError(err, context = '') {
 // itself. classifyHorizonError() is idempotent on an already-classified error
 // (see its `err.code && err.status` passthrough), so this is safe even if a
 // caller further up the stack also classifies defensively.
+/**
+ * Provides the with stellar retry operation in withStellarRetry.
+ * @param {Function} fn - Value used by withStellarRetry.
+ * @param {object} opts - Value used by withStellarRetry.
+ * @returns {Promise<*>} Result produced by withStellarRetry.
+ */
 async function withStellarRetry(fn, opts = {}) {
   const maxAttempts = opts.maxAttempts || MAX_ATTEMPTS;
   const baseDelay   = opts.baseDelay   || BASE_DELAY;
@@ -53,9 +71,17 @@ async function withStellarRetry(fn, opts = {}) {
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await fn();
+      return await withSpan('horizon.request', fn, {
+        attributes: { 'horizon.operation': label, 'horizon.attempt': attempt },
+      });
     } catch (err) {
-      if (!isTransient(err) || attempt === maxAttempts) throw classifyHorizonError(err, context);
+      // Non-transient errors (4xx except 429) are permanent failures — rethrow
+      // the original error immediately without classification so callers receive
+      // the unmodified error object (preserving .message, .response, and any
+      // custom properties). Do not retry.
+      if (!isTransient(err)) throw err;
+      // On the last retry attempt, classify the transient error before throwing.
+      if (attempt === maxAttempts) throw classifyHorizonError(err, context);
       const delay = Math.min(baseDelay * 2 ** (attempt - 1), MAX_DELAY);
       const wait  = delay + Math.floor(Math.random() * delay * 0.3);
       logger.warn(`${label} attempt ${attempt}/${maxAttempts} failed — retrying in ${wait}ms`, { error: err.message });

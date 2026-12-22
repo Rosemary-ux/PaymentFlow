@@ -29,6 +29,7 @@
  */
 
 const Decimal = require('decimal.js');
+const { Stroops } = require('./stroops');
 
 // XLM and USDC both carry exactly 7 decimal places on Stellar.
 const MONEY_DECIMALS = 7;
@@ -63,9 +64,20 @@ function toMoneyNumber(value) {
 
 /** -1 / 0 / 1, exact — never affected by float epsilon. */
 function compareMoney(a, b) {
-  return toMoney(a).cmp(toMoney(b));
+  return asStroops(a).compare(asStroops(b));
 }
 
+function asStroops(value) {
+  if (value instanceof Stroops) return value;
+  return Stroops.fromXLM(roundMoney(value).toFixed(MONEY_DECIMALS));
+}
+
+/**
+ * Provides the money equals operation in money.
+ * @param {*} a - Value used by moneyEquals.
+ * @param {*} b - Value used by moneyEquals.
+ * @returns {*} Result produced by moneyEquals.
+ */
 function moneyEquals(a, b) {
   return compareMoney(a, b) === 0;
 }
@@ -80,9 +92,10 @@ function moneyEquals(a, b) {
  * @param {Decimal|number|string} feeAmount - the fee owed
  */
 function classifyFeePayment(cumulativeTotal, feeAmount) {
-  const cumulative = roundMoney(cumulativeTotal);
-  const fee = toMoney(feeAmount);
-  const cmp = cumulative.cmp(fee);
+  const cumulative = asStroops(cumulativeTotal);
+  const fee = asStroops(feeAmount);
+  const delta = cumulative.subtract(fee);
+  const cmp = cumulative.compare(fee);
 
   let status;
   if (cmp < 0) status = 'partial';
@@ -93,8 +106,8 @@ function classifyFeePayment(cumulativeTotal, feeAmount) {
     status,
     feePaid: cmp >= 0,
     cumulativeTotal: cumulative.toNumber(),
-    excessAmount: status === 'overpaid' ? toMoneyNumber(cumulative.minus(fee)) : 0,
-    remainingBalance: toMoneyNumber(Decimal.max(0, fee.minus(cumulative))),
+    excessAmount: status === 'overpaid' ? delta.toNumber() : 0,
+    remainingBalance: cmp < 0 ? fee.subtract(cumulative).toNumber() : 0,
   };
 }
 
@@ -105,6 +118,7 @@ module.exports = {
   decimalFromMongo,
   roundMoney,
   toMoneyNumber,
+  asStroops,
   compareMoney,
   moneyEquals,
   classifyFeePayment,

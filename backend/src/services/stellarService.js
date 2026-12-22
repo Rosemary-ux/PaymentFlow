@@ -1,9 +1,10 @@
 "use strict";
 
-const { Operation } = require("@stellar/stellar-sdk");
+const { Operation, TransactionBuilder } = require("@stellar/stellar-sdk");
 const {
   server,
   isAcceptedAsset,
+  networkPassphrase,
   CONFIRMATION_THRESHOLD,
   FINALIZATION_THRESHOLD,
 } = require("../config/stellarConfig");
@@ -69,6 +70,18 @@ function normalizeAmount(rawAmount) {
   return parseFloat(Operation._fromXDRAmount(stroops));
 }
 
+function transactionMemo(tx) {
+  const inner = tx.inner_transaction || tx;
+  const type = inner.memo_type || tx.memo_type;
+  if (type && type !== 'none') return { memoType: type, memoValue: inner.memo ?? tx.memo };
+  if (tx.inner_transaction && tx.envelope_xdr) {
+    const envelope = TransactionBuilder.fromXDR(tx.envelope_xdr, networkPassphrase);
+    const memo = envelope.innerTransaction?.memo;
+    if (memo) return { memoType: memo.type, memoValue: memo.type === 'hash' ? memo.value?.toString('hex') : memo.value };
+  }
+  return { memoType: 'none', memoValue: null };
+}
+
 /**
  * Extract and validate the payment operation from a transaction.
  * Handles fee-bump transactions by unwrapping to the inner transaction.
@@ -80,7 +93,7 @@ function normalizeAmount(rawAmount) {
  *   - MEMO_NONE: No memo provided (MISSING_MEMO)
  *   - MEMO_ID, MEMO_HASH, MEMO_RETURN: Unsupported types (UNSUPPORTED_MEMO_TYPE)
  */
-async function extractValidPayment(tx, walletAddress) {
+async function extractValidPayment(tx, walletAddress, schoolId) {
   // #840 — A transaction can be included in a ledger yet have
   // `successful === false` (e.g. a failed operation). Such transactions must
   // NEVER be credited. Require an explicit success flag rather than merely
@@ -90,8 +103,29 @@ async function extractValidPayment(tx, walletAddress) {
   // Unwrap fee-bump transaction to get the inner transaction
   const innerTx = tx.inner_transaction || tx;
 
+  let inboundOperations;
+  if (schoolId) {
+    const { recordRejectedPayment } = require("./rejectedStellarPaymentService");
+    const operations = await withStellarRetry(
+      () => (typeof innerTx.operations === "function" ? innerTx : tx).operations(),
+      { label: "extractValidPayment.operations", context: `Transaction ${tx.hash} operations` },
+    );
+    inboundOperations = [];
+    for (const [index, op] of operations.records.entries()) {
+      if (!["payment", "path_payment_strict_send", "path_payment_strict_receive"].includes(op.type) || op.to !== walletAddress) continue;
+      if (detectAsset(op)) {
+        inboundOperations.push(op);
+        continue;
+      }
+      const reason = op.asset_type === "credit_alphanum4" && op.asset_code === "USDC"
+        ? "INVALID_ISSUER"
+        : "UNSUPPORTED_ASSET";
+      await recordRejectedPayment(schoolId, tx, op, reason, String(op.id || op.paging_token || index));
+    }
+  }
+
   // Check memo type and handle accordingly
-  const memoType = innerTx.memo_type || 'none';
+  const { memoType, memoValue } = transactionMemo(tx);
   
   if (memoType === 'none') {
     // No memo provided
@@ -109,7 +143,7 @@ async function extractValidPayment(tx, walletAddress) {
   }
 
   // MEMO_ID / MEMO_HASH decode back to the canonical intent memo (#1118).
-  const memo = decodeMemoToCanonical(innerTx.memo, memoType);
+  const memo = decodeMemoToCanonical(memoValue, memoType);
   if (!memo) {
     logger.warn('Transaction memo could not be decoded to a payment reference', {
       txHash: tx.hash,
@@ -118,7 +152,7 @@ async function extractValidPayment(tx, walletAddress) {
     return null;
   }
 
-  const ops = await withStellarRetry(() => innerTx.operations(), {
+  const ops = inboundOperations ? { records: inboundOperations } : await withStellarRetry(() => innerTx.operations(), {
     label: "extractValidPayment.operations",
     context: `Transaction ${tx.hash} operations`,
   });
@@ -501,10 +535,10 @@ async function detectAbnormalPatterns(
  *   UNSUPPORTED_ASSET (400)   — asset not accepted
  *   AMOUNT_TOO_LOW/HIGH (400) — outside configured limits
  */
-async function verifyTransaction(txHash, walletAddress, schoolId = null) {
+async function verifyTransaction(txHash, walletAddress, schoolId = null, retryOptions = {}) {
   const tx = await withStellarRetry(
     () => server.transactions().transaction(txHash).call(),
-    { label: "verifyTransaction", context: `Transaction ${txHash}` },
+    { ...retryOptions, label: "verifyTransaction", context: `Transaction ${txHash}` },
   );
 
   // 1. Validate transaction success
@@ -521,6 +555,7 @@ async function verifyTransaction(txHash, walletAddress, schoolId = null) {
 
   // 2. Find matching payment operation first (destination + asset checks before memo)
   const ops = await withStellarRetry(() => innerTx.operations(), {
+    ...retryOptions,
     label: "verifyTransaction.operations",
     context: `Transaction ${txHash} operations`,
   });
@@ -548,7 +583,7 @@ async function verifyTransaction(txHash, walletAddress, schoolId = null) {
   }
 
   // 3. Check memo type (after destination/asset are validated)
-  const memoType = innerTx.memo_type || 'none';
+  const { memoType, memoValue } = transactionMemo(tx);
 
   if (memoType === 'none') {
     const err = new Error(
@@ -570,7 +605,7 @@ async function verifyTransaction(txHash, walletAddress, schoolId = null) {
     throw err;
   }
 
-  const memo = decodeMemoToCanonical(innerTx.memo, memoType);
+  const memo = decodeMemoToCanonical(memoValue, memoType);
   if (!memo) {
     // A non-text memo that fails to decode carries no student identity — it is
     // an unrecognised value rather than a missing one, so report it as such.
@@ -604,9 +639,13 @@ async function verifyTransaction(txHash, walletAddress, schoolId = null) {
 
   // 6. Look up student to validate fee. School-scope when schoolId is provided so
   //    the same studentId string used across two schools resolves to the correct one.
-  const studentQuery = schoolId ? { schoolId, studentId: memo } : { studentId: memo };
+  const intent = schoolId && /^[A-F0-9]{8}$/.test(memo)
+    ? await PaymentIntent.findOne({ schoolId, memo })
+    : null;
+  const studentId = intent?.studentId || memo;
+  const studentQuery = schoolId ? { schoolId, studentId } : { studentId };
   const student = await Student.findOne(studentQuery);
-  const feeAmount = student ? student.feeAmount : null;
+  const feeAmount = student ? (intent?.amount ?? student.feeAmount) : null;
 
   const feeValidation =
     feeAmount != null
@@ -621,9 +660,10 @@ async function verifyTransaction(txHash, walletAddress, schoolId = null) {
   const networkFee = parseFloat(tx.fee_paid || "0") / 10000000; // Convert stroops to XLM
 
   return {
-    hash: tx.hash,
+    hash: tx.inner_transaction?.hash || tx.hash,
+    ...(tx.inner_transaction?.hash ? { feeBumpTxHash: tx.hash } : {}),
     memo: memo,
-    studentId: memo,
+    studentId,
     amount: amount,
     assetCode: asset.assetCode,
     assetType: asset.assetType,
@@ -679,13 +719,19 @@ async function syncPaymentsForSchool(school) {
     for (const tx of page.records) {
       summary.found++;
 
-      const existing = await Payment.findOne({ txHash: tx.hash, schoolId, deletedAt: null });
+      const canonicalHash = tx.inner_transaction?.hash || tx.hash;
+      const existing = await Payment.findOne({ txHash: canonicalHash, schoolId, deletedAt: null });
       if (existing) { summary.alreadyProcessed++; done = true; break; }
 
       summary.new++;
 
-      const valid = await extractValidPayment(tx, stellarAddress);
+      const valid = await extractValidPayment(tx, stellarAddress, schoolId);
       if (!valid) {
+        const { captureUnmatchedPayments } = require("./orphanedPaymentIngestion");
+        if (await captureUnmatchedPayments(tx, schoolId, stellarAddress)) {
+          summary.unmatched++;
+          continue;
+        }
         // Log if the tx was skipped due to wrong destination
         if (tx.successful) {
           const ops = await withStellarRetry(
@@ -756,7 +802,12 @@ async function syncPaymentsForSchool(school) {
           });
         }
       }
-      if (!student) { summary.unmatched++; continue; }
+      if (!student) {
+        const { captureUnmatchedPayments } = require("./orphanedPaymentIngestion");
+        await captureUnmatchedPayments(tx, schoolId, stellarAddress);
+        summary.unmatched++;
+        continue;
+      }
 
       summary.matched++;
 
@@ -856,8 +907,9 @@ async function syncPaymentsForSchool(school) {
           await savePayment({
             schoolId,
             studentId,
-            txHash: tx.hash,
-            correlationId: deriveCorrelationId(tx.hash),
+            txHash: canonicalHash,
+            feeBumpTxHash: tx.inner_transaction?.hash ? tx.hash : undefined,
+            correlationId: deriveCorrelationId(canonicalHash),
             amount: paymentAmount,
             feeAmount: feeAmountForRecord,
             feeCategory,
@@ -1097,7 +1149,8 @@ async function parseIncomingTransaction(txHash, walletAddress = null) {
     { label: "parseIncomingTransaction", context: `Transaction ${txHash}` },
   );
 
-  const memo = tx.memo ? tx.memo.trim() : null;
+  const { memoType, memoValue } = transactionMemo(tx);
+  const memo = decodeMemoToCanonical(memoValue, memoType);
 
   const ops = await withStellarRetry(() => tx.operations(), {
     label: "parseIncomingTransaction.operations",
@@ -1126,6 +1179,183 @@ async function parseIncomingTransaction(txHash, walletAddress = null) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Ledger finality polling (new for SUBMITTED → SUCCESS/FAILED flow)
+// ---------------------------------------------------------------------------
+
+/**
+ * Poll Horizon until a submitted transaction appears in a closed ledger and
+ * reaches at least CONFIRMED state (per the finality policy), or until a
+ * timeout expires.
+ *
+ * Design:
+ *   - Uses exponential backoff starting at POLL_INITIAL_DELAY_MS, capped at
+ *     POLL_MAX_DELAY_MS, with ±30 % jitter to spread concurrent polls.
+ *   - Times out after FINALITY_POLL_TIMEOUT_MS (env override, default 5 min).
+ *     On timeout the payment is failed with reason FINALITY_TIMEOUT.
+ *   - Horizon errors are retried (networkErrorBehavior = 'hold'). Only a
+ *     full-window timeout with nothing but errors produces STELLAR_NETWORK_ERROR.
+ *   - If Horizon reports the tx itself was not successful (on-chain failure)
+ *     the payment is failed immediately with TX_FAILED_ON_CHAIN.
+ *
+ * @param {object}  paymentDoc          - Mongoose Payment document (mutable)
+ * @param {string}  txHash              - Stellar transaction hash
+ * @param {object}  [opts]
+ * @param {number}  [opts.timeoutMs]    - Override for FINALITY_POLL_TIMEOUT_MS
+ * @param {number}  [opts.initialDelayMs] - First poll delay (default 2 s)
+ * @param {number}  [opts.maxDelayMs]   - Cap on backoff delay (default 10 s)
+ * @returns {Promise<{
+ *   status: 'SUCCESS'|'FAILED',
+ *   failureReason: string|null,
+ *   confirmationState: string,
+ *   confirmationStatus: string,
+ *   ledger: number|null,
+ * }>}
+ */
+const { PAYMENT_FAILURE_REASONS } = require('../constants/paymentStatus');
+
+const FINALITY_POLL_TIMEOUT_MS = parseInt(
+  process.env.FINALITY_POLL_TIMEOUT_MS || String(5 * 60 * 1000), // 5 minutes
+  10,
+);
+const FINALITY_POLL_INITIAL_DELAY_MS = parseInt(
+  process.env.FINALITY_POLL_INITIAL_DELAY_MS || '2000',
+  10,
+);
+const FINALITY_POLL_MAX_DELAY_MS = parseInt(
+  process.env.FINALITY_POLL_MAX_DELAY_MS || '10000',
+  10,
+);
+
+async function pollForLedgerInclusion(paymentDoc, txHash, opts = {}) {
+  const timeoutMs      = opts.timeoutMs    || FINALITY_POLL_TIMEOUT_MS;
+  const initialDelayMs = opts.initialDelayMs || FINALITY_POLL_INITIAL_DELAY_MS;
+  const maxDelayMs     = opts.maxDelayMs   || FINALITY_POLL_MAX_DELAY_MS;
+
+  const deadline = Date.now() + timeoutMs;
+  let attempt    = 0;
+  let lastNetworkError = null;
+
+  logger.info('Starting ledger finality poll', {
+    txHash,
+    timeoutMs,
+    schoolId: paymentDoc.schoolId,
+    studentId: paymentDoc.studentId,
+  });
+
+  while (Date.now() < deadline) {
+    attempt++;
+
+    // Exponential backoff with ±30 % jitter
+    if (attempt > 1) {
+      const base  = Math.min(initialDelayMs * 2 ** (attempt - 2), maxDelayMs);
+      const jitter = Math.floor(base * 0.3 * Math.random());
+      const untilWake = opts.wakeAt > Date.now() ? opts.wakeAt - Date.now() : Infinity;
+      const wait = Math.min(base + jitter, untilWake);
+      logger.debug('Ledger finality poll waiting before next attempt', { txHash, attempt, waitMs: wait });
+      await new Promise((r) => setTimeout(r, wait));
+    }
+
+    if (Date.now() >= deadline) break;
+
+    // 1. Fetch the transaction from Horizon
+    let tx;
+    try {
+      tx = await withStellarRetry(
+        opts.findTransaction || (() => server.transactions().transaction(txHash).call()),
+        { label: 'pollForLedgerInclusion', context: `Transaction ${txHash}`, maxAttempts: 1 },
+      );
+      lastNetworkError = null; // reset on successful fetch
+    } catch (err) {
+      if (err.code === 'NOT_FOUND') {
+        // Tx not yet visible on Horizon — may still be propagating. Keep polling.
+        logger.debug('Transaction not yet found on Horizon — retrying', { txHash, attempt });
+        continue;
+      }
+      // Transient Horizon error — hold and retry per networkErrorBehavior='hold'
+      lastNetworkError = err;
+      logger.warn('Horizon error during finality poll — holding', {
+        txHash, attempt, error: err.message, code: err.code,
+      });
+      continue;
+    }
+
+    opts.onInclusion?.(tx);
+
+    // 2. Check on-chain success flag. A tx can be included but failed (#840).
+    if (tx.successful === false) {
+      logger.warn('Transaction failed on-chain during finality poll', { txHash });
+      return {
+        status: 'FAILED',
+        failureReason: PAYMENT_FAILURE_REASONS.TX_FAILED_ON_CHAIN,
+        confirmationState: CONFIRMATION_STATES.FAILED,
+        confirmationStatus: 'failed',
+        ledger: tx.ledger_attr || tx.ledger || null,
+      };
+    }
+
+    // 3. Evaluate finality against the confirmation state machine
+    const txLedger = tx.ledger_attr || tx.ledger || null;
+    const checkConfirmation = determineConfirmationState(
+      txLedger,
+      paymentDoc.confirmationState || CONFIRMATION_STATES.DETECTED,
+      paymentDoc.isSuspicious || false,
+    );
+    const { state: nextState, changed, confirmationStatus } = await (opts.stopOnInclusion
+      ? checkConfirmation.catch(() => ({
+        state: CONFIRMATION_STATES.DETECTED, changed: false, confirmationStatus: 'pending_confirmation',
+      }))
+      : checkConfirmation);
+
+    logger.debug('Finality poll state check', {
+      txHash, attempt, txLedger, nextState, changed,
+    });
+
+    // 4. Advance the in-memory document's confirmationState so subsequent
+    //    determineConfirmationState calls don't regress it.
+    if (changed) {
+      paymentDoc.confirmationState = nextState;
+    }
+
+    if (isConfirmedOrAbove(nextState) || (opts.stopOnInclusion && txLedger && tx.successful)) {
+      logger.info('Transaction found in the ledger', {
+        txHash, confirmationState: nextState, attempts: attempt,
+      });
+      return {
+        status: 'SUCCESS',
+        failureReason: null,
+        confirmationState: nextState,
+        confirmationStatus,
+        ledger: txLedger,
+      };
+    }
+
+    // Not yet confirmed — keep polling
+    logger.debug('Transaction not yet confirmed — continuing poll', { txHash, nextState, attempt });
+  }
+
+  // Timeout expired
+  const failureReason = lastNetworkError
+    ? PAYMENT_FAILURE_REASONS.STELLAR_NETWORK_ERROR
+    : PAYMENT_FAILURE_REASONS.FINALITY_TIMEOUT;
+
+  logger.warn('Ledger finality poll timed out', {
+    txHash,
+    failureReason,
+    attempts: attempt,
+    timeoutMs,
+    schoolId: paymentDoc.schoolId,
+  });
+
+  return {
+    status: 'FAILED',
+    failureReason,
+    confirmationState: CONFIRMATION_STATES.FAILED,
+    confirmationStatus: 'failed',
+    ledger: null,
+  };
+}
+
 module.exports = {
   syncPaymentsForSchool,
   finalizeConfirmedPayments,
@@ -1144,6 +1374,7 @@ module.exports = {
   // Consumed by transactionPollingService (import + call) and covered by tests —
   // must be exported or those callers invoke `undefined`.
   determineConfirmationState,
+  pollForLedgerInclusion,
   // recordPayment was moved to transactionService.savePayment (db layer split);
   // re-exported under its original name since paymentController, retryService,
   // transactionQueueService, and transactionRetryQueue still import it from here.

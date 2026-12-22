@@ -1,5 +1,6 @@
 import Head from "next/head";
 import ReportDownload from "../components/ReportDownload";
+import { SkeletonDetailCard, SkeletonBlock } from "../components/Skeleton";
 import { useTranslation } from "react-i18next";
 
 export default function ReportsPage() {
@@ -7,7 +8,7 @@ export default function ReportsPage() {
   return (
     <>
       <Head>
-        <title>{t("nav.reports")} | {t("app.name")}</title>
+        <title>Reports | StellarEduPay</title>
       </Head>
       <ReportDownload />
     </>

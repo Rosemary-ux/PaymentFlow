@@ -3,12 +3,15 @@
 const mongoose = require('mongoose');
 const School = require('../models/schoolModel');
 const Payment = require('../models/paymentModel');
+const PaymentIntent = require('../models/paymentIntentModel');
+const { parentPaymentMemoPattern } = require('../utils/parentPaymentMemo');
 const Student = require('../models/studentModel');
 const { server } = require('../config/stellarConfig');
 const { extractValidPayment, detectMemoCollision, detectCrossSchoolMemoCollision, detectAbnormalPatterns, determineConfirmationState } = require('./stellarService');
 const { CONFIRMATION_STATES, isConfirmedOrAbove } = require('./paymentConfirmationStateMachine');
 const { validatePaymentAmount } = require('../utils/paymentLimits');
-const { compareAmounts, toStroops, stroopsToNumber, normalizeToNumber } = require('../utils/stellarAmount');
+const { Stroops, paymentAmountDecimal } = require('../utils/stroops');
+const { asStroops, classifyFeePayment, decimalFromMongo } = require('../utils/money');
 const { generateReferenceCode } = require('../utils/generateReferenceCode');
 const { emit: sseEmit } = require('./sseService');
 const lock = require('./distributedLock');
@@ -87,14 +90,15 @@ const MAX_CONCURRENT_SCHOOL_POLLS = Math.max(1, parseInt(
  */
 async function processTransaction(tx, school, fencingToken) {
   const { schoolId, stellarAddress } = school;
-  const correlationId = deriveCorrelationId(tx.hash);
+  const canonicalHash = tx.inner_transaction?.hash || tx.hash;
+  const correlationId = deriveCorrelationId(canonicalHash);
 
   // Cheap optimisation only: skip work for transactions we've clearly already
   // recorded. This is NOT the dedup guarantee — it is a read-then-write race
   // (two workers can both miss the row). The authoritative guard is the unique
   // index on Payment { schoolId, txHash }, which makes the insert below fail
   // atomically with code 11000 if a concurrent worker won the race.
-  const existing = await Payment.findOne({ schoolId, txHash: tx.hash, deletedAt: null });
+  const existing = await Payment.findOne({ schoolId, txHash: canonicalHash, deletedAt: null });
   if (existing) {
     return { processed: false, reason: 'duplicate' };
   }
@@ -103,17 +107,28 @@ async function processTransaction(tx, school, fencingToken) {
   _incFunnel('received', schoolId);
 
   // Extract and validate payment
-  const valid = await extractValidPayment(tx, stellarAddress);
+  const valid = await extractValidPayment(tx, stellarAddress, schoolId);
   if (!valid) {
-    return { processed: false, reason: 'invalid_payment' };
+    const { captureUnmatchedPayments } = require('./orphanedPaymentIngestion');
+    const captured = await captureUnmatchedPayments(tx, schoolId, stellarAddress);
+    return { processed: false, reason: captured ? 'orphaned_payment' : 'invalid_payment' };
   }
 
   const { payOp, memo, asset } = valid;
+  // Find student by memo (studentId)
+  const student = await Student.findOne({ schoolId, studentId: memo });
+  if (!student) {
+    const { captureUnmatchedPayments } = require('./orphanedPaymentIngestion');
+    await captureUnmatchedPayments(tx, schoolId, stellarAddress);
+    return { processed: false, reason: 'student_not_found' };
+  }
+
   // Exact stroop-based normalization (#842) — never parseFloat a monetary value.
-  const paymentAmount = normalizeToNumber(payOp.amount);
+  const exactAmount = Stroops.fromXLM(payOp.amount);
+  const paymentAmount = exactAmount.toNumber();
 
   // Validate payment amount is within configured limits
-  const limitValidation = await validatePaymentAmount(paymentAmount, {
+  const limitValidation = await validatePaymentAmount(exactAmount.toXLM(), {
     schoolId,
     asset: asset?.code,
   });
@@ -131,13 +146,6 @@ async function processTransaction(tx, school, fencingToken) {
   // Funnel: payment passed amount/memo validation
   _incFunnel('validated', schoolId);
 
-  // Find student by memo (studentId)
-  const student = await Student.findOne({ schoolId, studentId: memo });
-  if (!student) {
-    logger.warn('Student not found for memo', { txHash: tx.hash, correlationId, schoolId, memo });
-    return { processed: false, reason: 'student_not_found' };
-  }
-
   // Funnel: student matched by memo
   _incFunnel('matched', schoolId);
 
@@ -154,7 +162,6 @@ async function processTransaction(tx, school, fencingToken) {
   }
 
   const senderAddress = payOp.from || null;
-  const txDate = new Date(tx.created_at);
   const txLedger = tx.ledger_attr || tx.ledger || null;
 
   // Check for suspicious activity
@@ -183,41 +190,30 @@ async function processTransaction(tx, school, fencingToken) {
 
   // Calculate cumulative totals
   const previousPayments = await Payment.aggregate([
-    { $match: { schoolId, studentId: memo, confirmationStatus: 'confirmed', isSuspicious: false, deletedAt: null } },
+    { $match: { schoolId, studentId, confirmationStatus: 'confirmed', isSuspicious: false, deletedAt: null } },
     { $group: { _id: null, total: { $sum: '$amount' } } },
   ]);
-  const previousTotal = previousPayments.length ? previousPayments[0].total : 0;
-  // Sum/diff in exact stroop space (#842) so an exact cumulative match is never
-  // mis-flagged as underpaid/overpaid by a float rounding epsilon.
-  const cumulativeTotal = stroopsToNumber(toStroops(previousTotal) + toStroops(paymentAmount));
-  const remaining = stroopsToNumber(toStroops(student.feeAmount) - toStroops(cumulativeTotal));
-
-  const cumulativeVsFee = compareAmounts(cumulativeTotal, student.feeAmount);
-  let cumulativeStatus;
-  if (cumulativeVsFee < 0) cumulativeStatus = 'underpaid';
-  else if (cumulativeVsFee > 0) cumulativeStatus = 'overpaid';
-  else cumulativeStatus = 'valid';
-
-  const excessAmount = cumulativeStatus === 'overpaid'
-    ? stroopsToNumber(toStroops(cumulativeTotal) - toStroops(student.feeAmount))
-    : 0;
-
-  // Extract network fee
-  const networkFee = parseFloat(tx.fee_paid || '0') / 10000000;
+  const previousTotal = asStroops(decimalFromMongo(previousPayments[0]?.total));
+  const balance = classifyFeePayment(previousTotal.add(exactAmount), student.feeAmount);
+  const { cumulativeTotal, excessAmount, remainingBalance } = balance;
+  const cumulativeStatus = balance.status === 'partial' ? 'underpaid' : balance.status;
+  const networkFee = new Stroops(BigInt(tx.fee_paid || '0')).toNumber();
 
   // Record payment
   const paymentData = {
     schoolId,
-    studentId: memo,
+    studentId,
     txHash: tx.hash,
     transactionHash: tx.hash,
     correlationId,
     amount: paymentAmount,
+    amountStroops: exactAmount.value.toString(),
     feeAmount: student.feeAmount,
     feeValidationStatus: cumulativeStatus,
     excessAmount,
     status: isSuspicious ? 'FAILED' : (isConfirmed ? 'SUCCESS' : 'PENDING'),
     memo,
+    ...(intent ? { assetCode: asset?.code || 'XLM', assetType: payOp.asset_type } : {}),
     senderAddress,
     isSuspicious,
     suspicionReason,
@@ -238,15 +234,18 @@ async function processTransaction(tx, school, fencingToken) {
   try {
     await session.withTransaction(async () => {
       await Payment.create([paymentData], { session });
+      if (intent?.status === 'pending') {
+        await PaymentIntent.updateOne({ schoolId, _id: intent._id }, { $set: { status: 'completed' } }, { session });
+      }
 
       // Atomically update student balance if confirmed and not suspicious
       if (isConfirmed && !isSuspicious) {
         await Student.findOneAndUpdate(
-          { schoolId, studentId: memo },
+          { schoolId, studentId },
           {
             totalPaid: cumulativeTotal,
-            remainingBalance: Math.max(0, remaining),
-            feePaid: cumulativeTotal >= student.feeAmount,
+            remainingBalance,
+            feePaid: balance.feePaid,
           },
           { session }
         );
@@ -256,7 +255,7 @@ async function processTransaction(tx, school, fencingToken) {
     sseEmit(schoolId, 'payment', {
       txHash: tx.hash,
       correlationId,
-      studentId: memo,
+      studentId,
       amount: paymentAmount,
       feeValidationStatus: cumulativeStatus,
       status: paymentData.status,
@@ -267,7 +266,7 @@ async function processTransaction(tx, school, fencingToken) {
       txHash: tx.hash,
       correlationId,
       schoolId,
-      studentId: memo,
+      studentId,
       amount: paymentAmount,
       feeValidationStatus: cumulativeStatus,
       isSuspicious,
@@ -343,6 +342,12 @@ function getEffectiveBatchSize(queueDepth) {
   return Math.max(MIN_TRANSACTIONS_PER_POLL, Math.min(MAX_TRANSACTIONS_PER_POLL, scaled));
 }
 
+/**
+ * Provides the poll school transactions operation in transactionPollingService.
+ * @param {object} school - Value used by pollSchoolTransactions.
+ * @param {*} budget - Value used by pollSchoolTransactions.
+ * @returns {Promise<*>} Result produced by pollSchoolTransactions.
+ */
 async function pollSchoolTransactions(school, budget = null) {
   const backpressure = getQueueBackpressureState();
   if (backpressure.queueDepth >= backpressure.highWater) {
@@ -818,12 +823,33 @@ module.exports = {
   pollSchoolTransactions,
   processTransaction,
   // Exposed for testing
+  /**
+ * Provides the get backoff state operation in transactionPollingService.
+ * @returns {*} Result produced by _getBackoffState.
+ */
   _getBackoffState: () => ({ consecutiveErrors, currentIntervalMs }),
+  /**
+ * Retrieves horizon unreachable since from transactionPollingService.
+ * @returns {*} Result produced by getHorizonUnreachableSince.
+ */
   getHorizonUnreachableSince: () => horizonUnreachableSince,
+  /**
+ * Provides the get budget stats operation in transactionPollingService.
+ * @returns {*} Result produced by _getBudgetStats.
+ */
   _getBudgetStats: () => pollBudget.getStats(),
+  /**
+ * Provides the set poll budget operation in transactionPollingService.
+ * @param {*} budget - Value used by _setPollBudget.
+ * @returns {void} Completes without a return value.
+ */
   _setPollBudget: (budget) => { pollBudget = budget; },
   _runWithConcurrency: runWithConcurrency,
   _gatherSchoolSignals: gatherSchoolSignals,
+  /**
+ * Provides the reset backoff state operation in transactionPollingService.
+ * @returns {void} Completes without a return value.
+ */
   _resetBackoffState: () => {
     consecutiveErrors = 0;
     currentIntervalMs = SYNC_INTERVAL_MS;
