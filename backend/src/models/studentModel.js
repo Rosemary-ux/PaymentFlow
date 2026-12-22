@@ -41,6 +41,32 @@ const studentSchema = new mongoose.Schema(
      */
     creditAdjustments: { type: Number, default: 0 },
 
+    /**
+     * Idempotency claim for overpayment reconciliation (Issue #889).
+     *
+     * Before applying a credit the reconciliation job writes this sub-document
+     * atomically (findOneAndUpdate with $exists: false condition) using its own
+     * unique jobId. On restart the job skips any student whose claim already
+     * matches its jobId (credit is already applied) or whose status is
+     * 'resolved' (a previous run completed). Re-claiming requires an explicit
+     * operator action that sets status back to null (manual release).
+     *
+     * Transitions:
+     *   null  → 'claimed'   set by the job before mutation
+     *   'claimed' → 'resolved'  set by the job after credit is persisted
+     *
+     * A 'claimed' record that is never resolved (crash between claim and
+     * credit) is detected by monitoring: overpayment_reconciliation_claims
+     * gauge will show 'claimed' > 0 beyond the expected run window, which
+     * triggers an operator alert to inspect and manually release the claim.
+     */
+    overpaymentReconciliationClaim: {
+      jobId:     { type: String, default: null },
+      claimedAt: { type: Date,   default: null },
+      resolvedAt:{ type: Date,   default: null },
+      status:    { type: String, enum: ['claimed', 'resolved', null], default: null },
+    },
+
     // Parent contact for fee reminders — encrypted at rest (issue #1480), see
     // pre('save')/post('init') hooks below and studentPiiEncryption.js.
     parentEmail: { type: String, default: null, trim: true, lowercase: true },

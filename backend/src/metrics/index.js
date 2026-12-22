@@ -520,6 +520,42 @@ function recordBackupRestoreTestSuccess(timestampSeconds = Math.floor(Date.now()
   _lastBackupRestoreTestSuccessAt = timestampSeconds;
 }
 
+// overpayment_reconciliation_claims_total{status, school_id} — counts
+// overpayment credit claim outcomes per reconciliation job run.
+// status values: 'resolved' (credit applied), 'skipped_claimed' (another job
+// or a completed run already owns the claim — restart-safety signal).
+// A sustained 'skipped_claimed' count without a matching 'resolved' indicates
+// a job crashed between claim and credit write; that student's claim is stuck
+// and needs operator attention. See Issue #889.
+const overpaymentReconciliationClaimsTotal = new client.Counter({
+  name: 'overpayment_reconciliation_claims_total',
+  help: 'Overpayment reconciliation claim outcomes (resolved or skipped_claimed) per school',
+  labelNames: ['status', 'school_id'],
+  registers: [registry],
+});
+
+// overpayment_reconciliation_stuck_claims — number of students currently
+// holding a 'claimed' (not yet 'resolved') overpayment reconciliation marker,
+// queried live from MongoDB on each scrape. Any value > 0 beyond the expected
+// job run window warrants an operator alert. See Issue #889.
+new client.Gauge({
+  name: 'overpayment_reconciliation_stuck_claims',
+  help: "Number of students with an overpayment reconciliation claim stuck in 'claimed' state",
+  registers: [registry],
+  async collect() {
+    try {
+      const Student = require('../models/studentModel');
+      const count = await Student.countDocuments({
+        'overpaymentReconciliationClaim.status': 'claimed',
+        deletedAt: null,
+      });
+      this.set(count);
+    } catch (_) {
+      // DB may not be ready yet — scrape still succeeds
+    }
+  },
+});
+
 module.exports = {
   registry,
   mongoConnectionState,
@@ -556,4 +592,5 @@ module.exports = {
   recordBackupVerificationSuccess,
   lastBackupRestoreTestAgeSeconds,
   recordBackupRestoreTestSuccess,
+  overpaymentReconciliationClaimsTotal,
 };

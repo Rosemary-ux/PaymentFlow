@@ -331,12 +331,23 @@ async function dryRunRule(req, res, next) {
  *   {
  *     "studentClass": "JSS1",    // narrow to a class
  *     "academicYear": "2026",    // narrow to an academic year
- *     "paymentDate": "2026-07-01"
+ *     "paymentDate": "2026-07-01",
+ *     "jobId": "operator-supplied-uuid"  // optional; generated if absent
  *   }
  *
  * Returns a progress/status object.
  * For large cohorts the operation runs synchronously and returns when complete;
  * the status record is included in the response for client-side idempotency.
+ *
+ * Idempotency / restart safety (Issue #889)
+ * -----------------------------------------
+ * Each overpayment unit is guarded by an atomic claim marker written before
+ * any credit mutation.  On a restart with the same jobId the job skips any
+ * student already claimed or resolved by that run, so a crash between claim
+ * and credit write can never double-credit the student.
+ *
+ * Releasing a stuck 'claimed' record requires explicit operator action:
+ * set Student.overpaymentReconciliationClaim.status to null via the admin API.
  *
  * Precedence / conflict resolution
  * ---------------------------------
@@ -365,7 +376,12 @@ async function applyRule(req, res, next) {
       return next(err);
     }
 
-    const { studentClass, academicYear, paymentDate } = req.body || {};
+    const { studentClass, academicYear, paymentDate, jobId: suppliedJobId } = req.body || {};
+
+    // Stable job identifier — the caller may supply one for restartable runs; we
+    // generate one when absent so a fresh invocation always gets a clean scope.
+    const crypto = require('crypto');
+    const jobId = suppliedJobId || crypto.randomUUID();
 
     // Fetch students matching the cohort filter
     const studentFilter = { schoolId: req.schoolId, deletedAt: null };
@@ -376,7 +392,7 @@ async function applyRule(req, res, next) {
 
     const effectivePaymentDate = paymentDate ? new Date(paymentDate) : new Date();
     const bulkOps = [];
-    const results = { applied: 0, skipped: 0, overpayments: [], errors: [] };
+    const results = { applied: 0, skipped: 0, alreadyClaimed: 0, overpayments: [], errors: [] };
 
     // Pre-fetch active rules ONCE for the school to avoid N+1 DB calls per student
     const activeRules = await feeAdjustmentService.fetchSortedRules(req.schoolId);
@@ -401,14 +417,84 @@ async function applyRule(req, res, next) {
           continue;
         }
 
-        const newRemainingBalance = Math.max(0, newFee - (student.totalPaid || 0));
-        const feePaid = newRemainingBalance === 0 && newFee > 0
-          ? (student.totalPaid || 0) >= newFee
-          : student.feePaid;
-
-        // Detect overpayment: student already paid more than the new (lower) fee
         const isOverpayment = (student.totalPaid || 0) > newFee;
+
         if (isOverpayment) {
+          // ── Idempotent claim (Issue #889) ────────────────────────────────
+          // Write the claim atomically before any mutation.  The filter
+          // condition `$or: [ no claim yet, same jobId already claimed ]`
+          // ensures only one job can own this record.  A different job's
+          // claim blocks this run; the same job's claim is a no-op (restart).
+          const existingClaim = student.overpaymentReconciliationClaim;
+          const alreadyClaimedByThisJob =
+            existingClaim &&
+            existingClaim.jobId === jobId &&
+            (existingClaim.status === 'claimed' || existingClaim.status === 'resolved');
+          const alreadyClaimedByOtherJob =
+            existingClaim &&
+            existingClaim.jobId &&
+            existingClaim.jobId !== jobId &&
+            existingClaim.status !== null;
+          const alreadyResolved =
+            existingClaim && existingClaim.status === 'resolved';
+
+          if (alreadyResolved || (alreadyClaimedByThisJob && existingClaim.status === 'resolved')) {
+            // Credit was already applied and confirmed — skip entirely.
+            results.alreadyClaimed++;
+            continue;
+          }
+
+          if (alreadyClaimedByOtherJob) {
+            // Another job owns this record. Skip and report so the operator can
+            // investigate and release the claim if needed.
+            logger.warn({
+              msg: 'Overpayment credit skipped — claimed by a different job',
+              studentId: student.studentId,
+              schoolId: req.schoolId,
+              claimingJobId: existingClaim.jobId,
+              thisJobId: jobId,
+            });
+            results.alreadyClaimed++;
+            continue;
+          }
+
+          if (!alreadyClaimedByThisJob) {
+            // Write the claim marker atomically. Only succeeds if no other job
+            // has set a claim between our read and this write.
+            const claimed = await Student.findOneAndUpdate(
+              {
+                _id: student._id,
+                schoolId: req.schoolId,
+                $or: [
+                  { 'overpaymentReconciliationClaim.status': null },
+                  { 'overpaymentReconciliationClaim.status': { $exists: false } },
+                  { 'overpaymentReconciliationClaim.jobId': jobId },
+                ],
+              },
+              {
+                $set: {
+                  'overpaymentReconciliationClaim.jobId': jobId,
+                  'overpaymentReconciliationClaim.claimedAt': new Date(),
+                  'overpaymentReconciliationClaim.status': 'claimed',
+                  'overpaymentReconciliationClaim.resolvedAt': null,
+                },
+              },
+              { new: false },
+            );
+
+            if (!claimed) {
+              // Another job claimed between our read and this write — skip.
+              logger.warn({
+                msg: 'Overpayment credit claim lost to concurrent job — skipping',
+                studentId: student.studentId,
+                schoolId: req.schoolId,
+                jobId,
+              });
+              results.alreadyClaimed++;
+              continue;
+            }
+          }
+
           results.overpayments.push({
             studentId: student.studentId,
             name: student.name,
@@ -419,16 +505,28 @@ async function applyRule(req, res, next) {
           });
         }
 
+        const newRemainingBalance = Math.max(0, newFee - (student.totalPaid || 0));
+        const feePaid = newRemainingBalance === 0 && newFee > 0
+          ? (student.totalPaid || 0) >= newFee
+          : student.feePaid;
+
+        const updateSet = {
+          feeAmount: newFee,
+          remainingBalance: newRemainingBalance,
+          feePaid,
+        };
+
+        // For overpayments, resolve the claim as part of the same write so
+        // the mutation and the claim resolution are a single atomic operation.
+        if (isOverpayment) {
+          updateSet['overpaymentReconciliationClaim.status'] = 'resolved';
+          updateSet['overpaymentReconciliationClaim.resolvedAt'] = new Date();
+        }
+
         bulkOps.push({
           updateOne: {
             filter: { _id: student._id, schoolId: req.schoolId },
-            update: {
-              $set: {
-                feeAmount: newFee,
-                remainingBalance: newRemainingBalance,
-                feePaid,
-              },
-            },
+            update: { $set: updateSet },
           },
         });
 
@@ -449,14 +547,32 @@ async function applyRule(req, res, next) {
       });
     }
 
+    // Emit claim-state metrics so operations can alert on stuck 'claimed' records.
+    try {
+      require('../metrics').overpaymentReconciliationClaimsTotal.inc(
+        { status: 'resolved', school_id: req.schoolId },
+        results.overpayments.length,
+      );
+      if (results.alreadyClaimed > 0) {
+        require('../metrics').overpaymentReconciliationClaimsTotal.inc(
+          { status: 'skipped_claimed', school_id: req.schoolId },
+          results.alreadyClaimed,
+        );
+      }
+    } catch (_) {
+      // metrics module unavailable — proceed without instrumentation
+    }
+
     logger.info({
       msg: 'Fee adjustment rule applied',
       ruleId: rule._id,
       ruleName: rule.name,
       schoolId: req.schoolId,
+      jobId,
       studentsProcessed: students.length,
       applied: results.applied,
       skipped: results.skipped,
+      alreadyClaimed: results.alreadyClaimed,
       overpayments: results.overpayments.length,
     });
 
@@ -464,9 +580,11 @@ async function applyRule(req, res, next) {
       status: 'completed',
       ruleId: rule._id,
       ruleName: rule.name,
+      jobId,
       studentsProcessed: students.length,
       studentsUpdated: results.applied,
       studentsSkipped: results.skipped,
+      studentsAlreadyClaimed: results.alreadyClaimed,
       overpaymentCount: results.overpayments.length,
       overpayments: results.overpayments,
       errors: results.errors,
